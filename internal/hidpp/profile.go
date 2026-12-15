@@ -550,6 +550,22 @@ func (d *Device) ReloadProfile(sector int) error {
 	return d.SetCurrentProfileSector(sector)
 }
 
+// WriteSectorRaw writes a full sector verbatim (the CRC is recomputed over the
+// payload by writeSector, so a restored sector with a valid CRC round-trips
+// unchanged) and verifies the result by reading it back. Used by backup
+// restore.
+func (d *Device) WriteSectorRaw(sector int, data []byte) error {
+	if len(data) < 4 {
+		return fmt.Errorf("sector data too small (%d bytes)", len(data))
+	}
+	idx, err := d.onboardIndex()
+	if err != nil {
+		return err
+	}
+	cp := append([]byte(nil), data...)
+	return d.writeSector(idx, sector, cp)
+}
+
 // patchProfileSector reads a profile sector, applies mutate to a copy, and
 // writes it back with a fresh CRC.
 func (d *Device) patchProfileSector(sector int, mutate func(raw []byte) error) error {

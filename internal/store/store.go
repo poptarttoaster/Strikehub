@@ -229,7 +229,7 @@ func ListBackups() ([]string, error) {
 
 // LoadBackup reads a backup file by name (must not contain a path separator).
 func LoadBackup(name string) (*BackupFile, error) {
-	if strings.ContainsAny(name, "/\\") {
+	if name == "" || strings.ContainsAny(name, "/\\") {
 		return nil, fmt.Errorf("invalid backup name")
 	}
 	dir, err := Dir()
