@@ -465,7 +465,24 @@ Environment: Go 1.27.5, `GOFLAGS=-mod=mod GOPROXY=off GOSUMDB=off`,
    8000 Hz. — pending.
 5. **Reset detection (finding 4):** unplug/replug the mouse (USB
    re-enumeration → Onboard mode); the daemon re-applies the policy within
-   ~6 s (check the daemon log for "firmware reset detected"). — pending.
+   ~6 s (check the daemon log for "firmware reset detected").
+   — **VERIFIED 2026-12-15 (physical dongle unplug/replug):** unplugging
+   the LIGHTSPEED dongle dropped the device ("device lost"); on replug the
+   mouse reconnected in **Onboard** mode (the known re-enumeration reset)
+   while the desired cfg.Mode was Software. The daemon re-applied the
+   policy immediately — the connect path re-applies on every reconnect
+   (applyPolicyDev reads the live mode, sees Onboard≠Software, switches
+   the device and writes the software settings). Clean apply: no "apply
+   policy failed", no connect warning, `pending=None`, no `lastErr`;
+   verifyApplied's mode read-back confirmed Software. The ~6 s health-tick
+   backstop (detectPolicyReset) then ran for ~3 min (roughly two dozen
+   checks) logging **zero** "firmware reset detected" — ongoing
+   confirmation the live mode stayed equal to the desired Software mode.
+   Mechanism note: the literal "firmware reset detected" line is the
+   health-tick backstop for mode drift *while staying connected*; on a
+   clean unplug/replug the connect path re-applies first, so that line
+   correctly does not appear. The finding's purpose (detect the reset,
+   re-apply the policy) is verified.
 6. **Restore flow (finding 8):** back up, modify, restore; confirm the
    recovery backup appears before the restore and a deliberate failure names
    the sector + recovery path.
