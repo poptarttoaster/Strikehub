@@ -49,8 +49,16 @@ const (
 	debounceDelay = 350 * time.Millisecond
 )
 
+// capabilityRates is the device's full hardware polling-rate range (0x8061
+// ExtendedAdjustableReportRate indices 0..6): up to 8000 Hz on LIGHTSPEED
+// wireless, hardware-capped at 1000 Hz when USB-wired. Onboard and software
+// profile editors offer this full range because a profile's rate is a stored
+// value applied on wireless; the live dashboard offers only the device's
+// currently-supported list.
+var capabilityRates = []int{125, 250, 500, 1000, 2000, 4000, 8000}
+
 // defaultRates is used when the device does not report its supported list.
-var defaultRates = []int{125, 250, 500, 1000, 2000, 4000, 8000}
+var defaultRates = capabilityRates
 
 // ---------------------------------------------------------------------------
 // State mirrors — the JSON shapes served by the daemon API. They deliberately
@@ -106,7 +114,6 @@ type softwareState struct {
 	DPIX    int           `json:"dpiX"`
 	DPIY    int           `json:"dpiY"`
 	RateHz  int           `json:"rateHz"`
-	WiredHz int           `json:"wiredHz,omitempty"`
 	AnalogL analogSetView `json:"analogL"`
 	AnalogR analogSetView `json:"analogR"`
 }

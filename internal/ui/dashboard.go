@@ -375,11 +375,18 @@ func (a *App) updateDashboard(s stateSnapshot) {
 		a.withSync(func() { a.rateSel.SetSelected(selStr) })
 	}
 	setText(a.rateTile, rateText(targetRate))
-	supp := "125–8000 Hz"
+	var hint string
 	if len(rates) > 0 {
-		supp = fmt.Sprintf("%d–%d Hz", rates[0], rates[len(rates)-1])
+		maxR := rates[len(rates)-1]
+		if maxR < 8000 {
+			hint = fmt.Sprintf("Currently limited to %d Hz — a USB-wired connection caps at 1000 Hz. Switch to the LIGHTSPEED receiver for up to 8000 Hz.", maxR)
+		} else {
+			hint = "Up to 8000 Hz on LIGHTSPEED wireless (a USB-wired connection caps at 1000 Hz)."
+		}
+	} else {
+		hint = "Polling rate: up to 8000 Hz on wireless / 1000 Hz USB-wired."
 	}
-	a.rateHint.SetText("Supported: " + supp + " · one rate applies to wired and wireless (split not firmware-verified).")
+	a.rateHint.SetText(hint)
 }
 // rateText renders the polling-rate tile value.
 func rateText(hz int) string {

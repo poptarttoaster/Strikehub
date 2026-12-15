@@ -207,7 +207,7 @@ func (a *App) openEditProfileDialog(p profileView) {
 	link.OnChanged = func(bool) { rebuild() }
 	rebuild()
 
-	rates := a.currentRateOptions()
+	rates := capabilityRates
 	rateOpts := make([]string, len(rates))
 	for i, r := range rates {
 		rateOpts[i] = fmt.Sprintf("%d Hz", r)
@@ -439,7 +439,7 @@ func (a *App) openEditPresetDialog(sp softwareProfileView) {
 	sw := sp.Software
 	xEntry := numEntry(sw.DPIX)
 	yEntry := numEntry(sw.DPIY)
-	rates := a.currentRateOptions()
+	rates := capabilityRates
 	rateOpts := make([]string, len(rates))
 	for i, r := range rates {
 		rateOpts[i] = fmt.Sprintf("%d Hz", r)

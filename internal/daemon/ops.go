@@ -658,6 +658,26 @@ func (d *Daemon) setRate(hz int) error {
 	if !valid {
 		return fmt.Errorf("unsupported polling rate %d Hz", hz)
 	}
+	// Respect the device's current hardware ceiling: USB-wired is capped at
+	// 1000 Hz; 8000 Hz is only reachable on LIGHTSPEED wireless. The live
+	// dashboard only offers the device's currently-supported rates, so this
+	// guard turns a misleading timeout into a clear message for direct API
+	// calls — and avoids persisting a rate the current connection can't reach.
+	d.mu.Lock()
+	sup := append([]int(nil), d.rateSupport...)
+	d.mu.Unlock()
+	if len(sup) > 0 {
+		reachable := false
+		for _, r := range sup {
+			if r == hz {
+				reachable = true
+				break
+			}
+		}
+		if !reachable {
+			return fmt.Errorf("%d Hz not reachable on the current connection (device supports up to %d Hz now; USB-wired caps at 1000 Hz, 8000 Hz needs LIGHTSPEED wireless)", hz, sup[len(sup)-1])
+		}
+	}
 	d.mu.Lock()
 	d.cfg.Software.RateHz = hz
 	err := store.SaveConfig(d.cfg)
