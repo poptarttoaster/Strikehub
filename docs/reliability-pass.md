@@ -383,6 +383,47 @@ is a test-tool quirk, not a product issue.
 
 ---
 
+## Bug found during icon-swap verification — stale desktop-entry icon (post-pass, 2026-12-15)
+
+**Symptom.** With the product-photo-icons build installed, the tray icon
+showed the new mouse crop but the KDE task bar (and app-menu entry) kept
+showing the old raster: the window's `_NET_WM_ICON` and the daemon's embedded
+tray icon had changed, the task bar had not.
+
+**Root cause.** KDE resolves a window's icon through the matching `.desktop`
+entry's `Icon=` path, not through `_NET_WM_ICON`. On machines where
+`~/.local/share/applications/strikehub.desktop` and a hicolor icon were
+installed by hand, `Icon=` points at a static file
+(`~/.local/share/icons/hicolor/128x128/apps/strikehub.png`) plus a stale
+scalable vector; nothing kept those in sync with the binary, so every icon
+change left the task bar stale. (The repo's daemon writes only the autostart
+entry, which carries no `Icon=`.)
+
+**Fix.** `internal/ui/desktopicon.go`: the GUI refreshes that on-disk raster
+from its embedded `icon.png` at startup and removes the stale scalable vector
+slot (the project ships no vector any more). Gated on the entry or an icon
+file actually existing, so clean machines get no side-effect writes; failures
+are best-effort and silent.
+
+**Tests.** `internal/ui/desktopicon_test.go`: hermetic, fake `HOME` — clean
+machine untouched; installed machine gets the embedded bytes written and the
+stale vector removed; second pass idempotent.
+
+**Verification (2026-12-15, live session, commit `f8d1783`).** The fix build
+ran on the live system: the on-disk raster became byte-identical to the
+embedded `icon.png` (md5 `2ecc03cc…`), the stale svg was removed, the entry
+file itself was untouched, and no extra window appeared. A screen capture
+showed the mouse crop in the system tray and in the task bar band; the user
+confirmed in the live session that tray, task bar and title bar all show the
+intended icon ("working as intended … for the icons"). The test install is
+reversible: binaries and icon files are backed up under `/tmp/opencode/`.
+
+**Limitation.** KDE caches icons in memory; a shell that already cached the
+old file could keep showing it until the entry is re-created or plasmashell
+restarts. Not observed in this session.
+
+---
+
 ## Automated tests — coverage vs the review's list
 
 New hermetic tests (no device, no GUI, no network): `internal/store`
