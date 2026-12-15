@@ -222,8 +222,12 @@ reported explicitly when it happens.
 (`"123456789"` → `0x29B1`), empty-input init value, table sanity, big-endian
 byte order matching `writeSector`.
 
-**Limitation.** The no-op skip and read-back verification run against the
-physical device only; checklist item.
+**Physical verification (2026-12-15, live device).** Confirmed by the A/B
+test in checklist item 7: a changed name performs a real flash write with
+read-back verification, and re-issuing the identical name skips the flash
+write entirely. Observed via temporary STRIKEHUB_TRACE-gated logging at the
+skip/write decision point (`patchProfileSector`), reverted after testing;
+the deployed binary was untouched. No remaining limitation on the skip.
 
 ### 10. Single-instance daemon — DONE
 
@@ -470,7 +474,27 @@ Environment: Go 1.27.5, `GOFLAGS=-mod=mod GOPROXY=off GOSUMDB=off`,
    sha256 stable). The deliberate-failure naming leg still needs a real
    mid-write interruption.
 7. **No-op writes (finding 9):** setting a profile name/rate to its current
-   value performs no flash write (no device activity in the log). — pending.
+   value performs no flash write (no device activity in the log).
+   — **VERIFIED 2026-12-15 (A/B against the live device):** on slot 2
+   (disabled, so the active profile was undisturbed), `WriteProfile
+   {"slot":2,"patch":{"name":"probe"}}` performed a real flash write
+   (255-byte sector; read-back shows `probe`). Re-issuing the same name
+   logged `sector 2: patch is a no-op — skipping flash write` and performed
+   no sector write. Restoring `name:""` performed another real write; the
+   profile returned to baseline (name `''`, dpi 800, rate 8000, enabled
+   false). The restored sector differed from baseline only in the name
+   region (`0x00` vs erased `0xFF` — the product's normal empty-name
+   encoding) and the recomputed CRC-16; every functional field matched.
+   The production daemon logs nothing about sector writes, so the "no
+   device activity in the log" criterion was observed with temporary
+   STRIKEHUB_TRACE-gated lines at the exact skip/write decision point in
+   `patchProfileSector`; the instrumentation was reverted afterwards (tree
+   clean, deployed binary untouched — the trace build stayed in `/tmp`).
+   Observation: firing `SetMode`→read→`SetMode` back-to-back (no settle
+   time) dropped the wireless link once ("device error 0x08 (busy)"); the
+   mouse recovered on a physical wake and the daemon reconnected
+   automatically. With settle time between commands the whole sequence ran
+   cleanly.
 8. **Single instance (finding 10):** starting a second daemon while one runs
    exits quietly; the running instance keeps serving.
    — **VERIFIED 2026-12-15:** second daemon exits with "strikehubd is
