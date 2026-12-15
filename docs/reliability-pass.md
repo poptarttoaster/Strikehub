@@ -1644,6 +1644,16 @@ setter and getDeviceName share fn 0x01), so the retry must hang off
 explicitly read-marked call paths. Awaiting reproduction on the new builds;
 the no-automatic-repetition doctrine for uncertain flash writes is untouched.
 
+**Physical-pass update (18:42):** user unplugged and replugged the cable.
+The loss was a genuine ENODEV (`write /dev/hidraw11: no such device`), not
+`0x08 busy` — #13 did not reproduce on this event. Detection was immediate,
+reconnect took ~5 s (18:42:13 lost → 18:42:18 connected), and no churn
+followed. One transient `discover: no hidraw permission` line appeared at
+18:42:15: the new wired hidraw nodes appeared before the udev `uaccess` ACL
+had settled, and the next discovery cycle opened the node fine (daemon is
+running on `/dev/hidraw8`, the c0a8 wired interface). Self-healing OS-level
+race at replug; daemon behaviour was correct (log + retry). Not filed.
+
 ### 14. Haptics footnote over-claims where changes persist — FIXED
 The tab footnote said changes "persist in the active onboard profile".
 Software mode persists to StrikeHub's config.json plus a live device write;
@@ -1658,6 +1668,34 @@ an explanation instead of the sliders in onboard mode, pointing at the
 Dashboard mode selector (house pattern shared with the Buttons and Profiles
 tabs). Fyne layouts do not skip hidden widgets, so the body is swapped
 rather than hidden; hermetic coverage in haptics_test.go.
+
+## Physical pass log (2026-12-15, user-assisted)
+
+Results observed on the live device (wireless `046d:40bd` over receiver
+`046d:c54d`, then wired `046d:c0a8`), with the session recorder running.
+Fake-device results live in the per-finding entries above; this section is
+what the hardware actually did:
+
+- **H3 second-instance lock**: refusal with holder PID, exit 1 — live pass.
+- **GUI slider moves** (actuation 5, rapid 2, haptics 3, mode→Onboard,
+  slot→1, ~18:24): config.json only; slot 1's 255-byte sector byte-identical
+  to baseline — onboard flash untouched by UI edits, as designed.
+- **Onboard/Software toggle** (user, ~18:41): mode selector switches the
+  device's onboard mode and the Haptics tab body swaps (#15 UI); verifiably
+  working per user.
+- **Wired cable test** (user unplugged + replugged + nudged, 18:42):
+  immediate ENODEV detection on the old wireless node; one transient
+  `no hidraw permission` discovery line while the udev ACL settled;
+  reconnect to the wired interface in ~5 s; device resets to Onboard on
+  replug (known quirk) and the daemon re-applied the stored Software mode
+  within ~1 s (state poll reads the device's real mode back: 2);
+  battery 92 % with `charging: true` (cable recognised); DPI 800; polling
+  quiet afterwards, no `0x08 busy`, no reconnect churn. **Pass.**
+- **Observation (cosmetic, unfiled)**: the firmware's DeviceName string
+  (feature 0x0005) decodes as "PRO X2 SUPERSTRIKE" on every connect today,
+  wireless and wired alike. Either a firmware-side typo or a one-byte
+  assembly artefact; a read-only raw chunk dump would settle it. UI shows
+  whatever the device reports; nothing is hard-coded.
 
 ## Rollback
 
