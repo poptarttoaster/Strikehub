@@ -110,6 +110,13 @@ type Device struct {
 	Timeout   time.Duration
 }
 
+// NewDevice wraps an already-open HID++ channel. Open is the production
+// path; this seam lets tests drive a Device over an in-process socket pair
+// without a hidraw node or hardware (review M1).
+func NewDevice(f *os.File, path string, index byte) *Device {
+	return &Device{f: f, Path: path, Index: index, Timeout: 4 * time.Second}
+}
+
 // Open opens a hidraw node for HID++ traffic. The caller is responsible for
 // having read/write permission (see the shipped udev rule).
 func Open(path string, index byte) (*Device, error) {
@@ -118,7 +125,7 @@ func Open(path string, index byte) (*Device, error) {
 		return nil, err
 	}
 	// 4s matches Solaar's DEFAULT_TIMEOUT; some setters reply slowly.
-	return &Device{f: f, Path: path, Index: index, Timeout: 4 * time.Second}, nil
+	return NewDevice(f, path, index), nil
 }
 
 func (d *Device) Close() error {

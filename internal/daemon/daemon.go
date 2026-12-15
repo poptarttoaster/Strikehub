@@ -56,6 +56,16 @@ type Daemon struct {
 	devMu sync.Mutex
 	dev   *hidpp.Device
 
+	// txnMu serializes whole settings transactions: persisting the desired
+	// state, writing the device, and verifying the write happen as one unit
+	// (review M1). Without it, two concurrent setters could persist in one
+	// order and write in the other — leaving disk and hardware disagreeing
+	// — or an older operation could reset/clear pending work a newer
+	// operation had already established. Lock order: txnMu → devMu → mu,
+	// never the reverse. No path acquires txnMu while holding devMu or mu;
+	// every caller of a settings mutator releases those first.
+	txnMu sync.Mutex
+
 	// pending tracks desired settings that have not been confirmed on the
 	// device yet (guarded by mu). The monitor loop retries applyPolicy with
 	// bounded backoff while pending stays set; a successful, verified apply
@@ -157,7 +167,8 @@ func (d *Daemon) ShutdownRequested() { d.Shutdown() }
 // withDevice runs fn against the current device with devMu held for the
 // whole call, so the device can never be closed or replaced mid-transaction
 // (the old fetch-then-release pattern allowed exactly that race). fn may
-// take d.mu — the lock order is devMu before mu, never the reverse.
+// take d.mu — the global lock order is txnMu (settings transactions) →
+// devMu → mu, never the reverse.
 func (d *Daemon) withDevice(fn func(dev *hidpp.Device) error) error {
 	d.devMu.Lock()
 	defer d.devMu.Unlock()

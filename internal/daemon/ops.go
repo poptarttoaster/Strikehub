@@ -374,7 +374,21 @@ func (d *Daemon) applyPolicyDev(dev *hidpp.Device) error {
 // yet confirmed so the monitor loop retries with bounded backoff. Returns
 // the warning text (for display) and the hard error (nil when the apply
 // "succeeded with complaints" or was deferred).
+//
+// The apply, its verification and the pending update run as one settings
+// transaction (review M1): no other persist-and-write path can interleave
+// between them, so an older operation can never clear or overwrite the
+// pending state a newer one established.
 func (d *Daemon) applyPolicyTracked() (string, error) {
+	d.txnMu.Lock()
+	defer d.txnMu.Unlock()
+	return d.applyPolicyTrackedHeld()
+}
+
+// applyPolicyTrackedHeld is the body of applyPolicyTracked. Callers must
+// already hold txnMu — the settings mutators (setMode, setSoftware,
+// restore) run it inside their own transaction.
+func (d *Daemon) applyPolicyTrackedHeld() (string, error) {
 	err := d.applyPolicy()
 	if err != nil {
 		if errors.Is(err, ErrNotConnected) {
@@ -713,6 +727,8 @@ func (d *Daemon) reapplyErr() (any, error) {
 }
 
 func (d *Daemon) setMode(mode int) error {
+	d.txnMu.Lock() // one settings transaction: persist + apply + verify (review M1)
+	defer d.txnMu.Unlock()
 	if mode != store.ModeOnboard && mode != store.ModeSoftware {
 		return fmt.Errorf("invalid mode %d (want %d onboard or %d software)", mode, store.ModeOnboard, store.ModeSoftware)
 	}
@@ -724,7 +740,7 @@ func (d *Daemon) setMode(mode int) error {
 		return err
 	}
 	d.resetPending() // config change → fresh retry cycle
-	if warn, perr := d.applyPolicyTracked(); perr != nil {
+	if warn, perr := d.applyPolicyTrackedHeld(); perr != nil {
 		if errors.Is(perr, ErrNotConnected) {
 			// Stored; the policy applies automatically on connect.
 		} else {
@@ -760,6 +776,8 @@ func (d *Daemon) setModeErr(mode int) (any, error) {
 }
 
 func (d *Daemon) setSoftware(sw store.Software) error {
+	d.txnMu.Lock() // one settings transaction: persist + apply + verify (review M1)
+	defer d.txnMu.Unlock()
 	d.mu.Lock()
 	d.cfg.Software = sw
 	err := store.SaveConfig(d.cfg)
@@ -772,7 +790,7 @@ func (d *Daemon) setSoftware(sw store.Software) error {
 	d.mu.Unlock()
 	d.resetPending() // config change → fresh retry cycle
 	if mode == store.ModeSoftware {
-		if warn, aerr := d.applyPolicyTracked(); aerr != nil {
+		if warn, aerr := d.applyPolicyTrackedHeld(); aerr != nil {
 			if !errors.Is(aerr, ErrNotConnected) {
 				return aerr
 			}
@@ -788,6 +806,8 @@ func (d *Daemon) setSoftware(sw store.Software) error {
 // setAnalog stores and (in software mode) applies one button's settings.
 // Returns a warning string when the change could only be stored.
 func (d *Daemon) setAnalog(button int, s analogSetP) (string, error) {
+	d.txnMu.Lock() // one settings transaction: persist + write + read-back (review M1)
+	defer d.txnMu.Unlock()
 	if button != 0 && button != 1 {
 		return "", fmt.Errorf("button must be 0 (left) or 1 (right)")
 	}
@@ -960,6 +980,8 @@ func (d *Daemon) connectedSnapshot() bool {
 }
 
 func (d *Daemon) setDPI(x, y int) error {
+	d.txnMu.Lock() // one settings transaction: persist + write + read-back (review M1)
+	defer d.txnMu.Unlock()
 	d.mu.Lock()
 	mode := d.cfg.Mode
 	d.mu.Unlock()
@@ -1005,6 +1027,8 @@ func (d *Daemon) setDPI(x, y int) error {
 }
 
 func (d *Daemon) setRate(hz int) error {
+	d.txnMu.Lock() // one settings transaction: persist + write + read-back (review M1)
+	defer d.txnMu.Unlock()
 	d.mu.Lock()
 	mode := d.cfg.Mode
 	d.mu.Unlock()
@@ -1095,6 +1119,8 @@ func (d *Daemon) slotSector(slot int) (int, error) {
 }
 
 func (d *Daemon) switchProfile(slot int) error {
+	d.txnMu.Lock() // one settings transaction: device switch + persist (review M1)
+	defer d.txnMu.Unlock()
 	if ls := d.lockedSlot(); ls != 0 && slot != ls {
 		return fmt.Errorf("profile lock is on (pinned to slot %d) — unlock it in StrikeHub to switch", ls)
 	}
@@ -1311,6 +1337,8 @@ func (d *Daemon) rescan() (any, error) {
 // ---------------------------------------------------------------------------
 
 func (d *Daemon) importHits(code string) (any, error) {
+	d.txnMu.Lock() // one settings transaction: persist + write + read-back (review M1)
+	defer d.txnMu.Unlock()
 	s, err := hits.Decode(code)
 	if err != nil {
 		return nil, err
@@ -1582,6 +1610,8 @@ func (d *Daemon) restoreSectors(dev sectorDevice, bf *store.BackupFile) (string,
 }
 
 func (d *Daemon) restore(name string) error {
+	d.txnMu.Lock() // one settings transaction: sector writes + config save + apply (review M1)
+	defer d.txnMu.Unlock()
 	bf, err := store.LoadBackup(name)
 	if err != nil {
 		return err
@@ -1645,7 +1675,7 @@ func (d *Daemon) applyRestoredConfig(bf *store.BackupFile, recPath string, secto
 	}
 
 	d.resetPending()
-	if warn, perr := d.applyPolicyTracked(); perr != nil {
+	if warn, perr := d.applyPolicyTrackedHeld(); perr != nil {
 		if !errors.Is(perr, ErrNotConnected) {
 			d.setLastError("apply after restore: " + perr.Error())
 		}

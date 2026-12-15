@@ -57,6 +57,8 @@ func (d *Daemon) setDefaultSlot(slot int) error {
 // setLock pins (or unpins) the device to a profile slot. While locked,
 // profile switches are refused and reconnects re-activate the locked slot.
 func (d *Daemon) setLock(enabled bool, slot int) error {
+	d.txnMu.Lock() // one settings transaction: persist + activate (review M1)
+	defer d.txnMu.Unlock()
 	if enabled {
 		if slot < 1 {
 			slot = d.cfg.DefaultSlot
@@ -374,6 +376,8 @@ func (d *Daemon) deleteSoftwareProfile(name string) error {
 // applySoftwareProfile makes a preset the active software settings and
 // pushes them to the device (software mode only).
 func (d *Daemon) applySoftwareProfile(name string) error {
+	d.txnMu.Lock() // one settings transaction: persist + apply (review M1)
+	defer d.txnMu.Unlock()
 	d.mu.Lock()
 	idx := -1
 	for i, p := range d.cfg.SoftwareProfiles {

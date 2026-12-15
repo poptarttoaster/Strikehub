@@ -919,6 +919,81 @@ trade: unconfirmed beats falsely confirmed.
 
 ---
 
+### M1. Concurrent settings can leave disk and hardware inconsistent — FIXED
+
+**Status: confirmed at `c385d23`, still applies at `d6be908`.** H1–H3
+and M2 did not touch the setter lock structure, so the reviewed lines
+still hold (line numbers shifted): `setDPI` (`ops.go:982`) saves under
+`mu`, unlocks, then writes under `devMu` via `withDevice`; `setRate` and
+`setAnalog` follow the same persist→unlock→write shape. Two concurrent
+setters can persist in one order and write in the other, leaving disk
+and hardware disagreeing, and an older operation's completion can reset
+or clear pending bookkeeping a newer operation established.
+
+**Implemented fix.** A transaction mutex serializes whole settings
+transactions, per the acceptance criteria:
+
+- New `txnMu` on `Daemon` (`daemon.go`); the documented lock order is
+  now **txnMu → devMu → mu, never the reverse**. Every settings
+  mutator takes `txnMu` for its whole body: `setMode`, `setSoftware`,
+  `setAnalog`, `setDPI`, `setRate`, `switchProfile`, `importHits`,
+  `restore` (sector writes + recovery backup + config save + apply),
+  `setLock`, `applySoftwareProfile`, and the public
+  `applyPolicyTracked`. Persist, device write, read-back and pending
+  bookkeeping therefore happen as one unit: a second setter can never
+  persist or write underneath an in-flight transaction, and an older
+  operation cannot leave pending state that contradicts a newer one.
+- `applyPolicyTracked` split into a public lock-taking wrapper and
+  `applyPolicyTrackedHeld` (the body) for the mutators that already
+  hold `txnMu` (`setMode`, `setSoftware`, `setAnalog`, restore). The
+  three monitor-side callers (`retryPending`, `detectPolicyReset`,
+  `connectAsync`) were audited: none holds `devMu` or `mu`, so the
+  public wrapper is safe there. `withDevice` callbacks never take
+  `txnMu` — no lock-order inversion exists (the only nesting is
+  txnMu→devMu→mu).
+- Scope note: profile CRUD (`DuplicateProfile`, `ImportProfile`,
+  `setProfileButton`) and `reapply`/`refreshLive` are **not** wrapped —
+  the device-only paths have no persist-then-write inversion, and
+  `reapply` reads config without persisting. `switchProfile` is wrapped
+  because it persists the active slot.
+- Offline and deferred behavior preserved: the offline branches
+  (store-for-connect, wireless-ceiling refusals) are unchanged and
+  still run inside the transaction; a refusal persists nothing.
+- New `hidpp.NewDevice(f, path, index)` constructor seam: `Open` is
+  unchanged production code, tests build a `Device` over an in-process
+  socket pair. No wire behavior was invented.
+
+**Test result.** `internal/daemon/txn_test.go` (hermetic: `syscall`
+socket pair + responder goroutine speaking the classic-DPI wire
+protocol, config dir redirected to a temp dir, no hardware, no device
+nodes): **deterministic interleaving** — op1 gated at the wire ack
+(mid-transaction, past its persist); op2 must not complete, persist or
+reach the wire while op1 is in flight; on release, disk, wire order and
+hardware all agree (`[800, 1600]`, final 1600). **Stale-op pending** —
+a confirmed older write cannot leave contradictory bookkeeping when the
+newer write's read-back is stale (pending names the newer value).
+**Offline paths preserved** — setDPI/setAnalog/setRate store for
+connect with the original warnings. **Ceiling guard preserved** — a
+refused rate persists nothing and reaches no wire call. Negative check:
+with the `txnMu` wrap temporarily removed from `setDPI`, the
+interleaving test fails exactly as the review predicted ("disk changed
+under the in-flight transaction: 1600, want 800") — the test pins the
+fix, not just the happy path. Full `go build ./...`, `go vet ./...`,
+`go test ./...` and `go test -race ./...` green; both native builds
+compile to `/tmp/opencode/m1-check/` — not installed, not run against
+the live setup. `gofmt` clean on every touched file (the pre-existing
+EOF-newline debt in `profiles.go` was fixed as a side effect; untouched
+files keep their recorded debt).
+
+**Remaining limitation.** No physical-device claims: the transaction
+serialization is exercised against a fake wire device only. Real-device
+timing (the ~2 s settle between commands) is untouched by this change —
+`txnMu` only orders transactions, it adds no delays and changes no wire
+bytes. The user's deliberate 1 kHz polling setting is not logged or
+modified by any test (tests run against temp config dirs).
+
+---
+
 ## Rollback
 
 The live installation is untouched and remains the source of truth:
