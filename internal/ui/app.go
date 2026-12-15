@@ -282,7 +282,6 @@ type analogCtrls struct {
 	side      int
 	actSlider *accentSlider
 	actVal    *canvas.Text
-	rtCheck   *widget.Check
 	rtSlider  *accentSlider
 	rtVal     *canvas.Text
 	hapSlider *accentSlider

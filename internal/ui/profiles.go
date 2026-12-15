@@ -436,7 +436,6 @@ func (a *App) openNewPresetDialog() {
 // presetSideWidgets holds the editable widgets of one preset side row.
 type presetSideWidgets struct {
 	act, rtl, hap *widget.Entry
-	rt            *widget.Check
 }
 
 func (a *App) openEditPresetDialog(sp softwareProfileView) {
@@ -487,7 +486,6 @@ func (a *App) openEditPresetDialog(sp softwareProfileView) {
 			return analogSetView{
 				Actuation: clamp(entryInt(w.act, base.Actuation), 1, 10),
 				Rapid:     clamp(entryInt(w.rtl, base.Rapid), 1, 5),
-				RapidOff:  !w.rt.Checked,
 				Haptics:   clamp(entryInt(w.hap, base.Haptics), 0, 6),
 			}
 		}
@@ -509,12 +507,10 @@ func (a *App) presetSide(label string, set analogSetView) (*presetSideWidgets, f
 		rtl: numEntry(set.Rapid),
 		hap: numEntry(set.Haptics),
 	}
-	w.rt = widget.NewCheck("Rapid trigger", nil)
-	w.rt.SetChecked(!set.RapidOff)
 	row := container.NewVBox(
 		caption(label),
 		container.NewBorder(nil, nil, widget.NewLabel("Actuation (1–10)"), nil, w.act),
-		container.NewBorder(nil, nil, w.rt, nil, container.NewHBox(widget.NewLabel("Min rapid (1–5)"), w.rtl)),
+		container.NewBorder(nil, nil, widget.NewLabel("Min rapid (1–5)"), nil, w.rtl),
 		container.NewBorder(nil, nil, widget.NewLabel("Haptics (0=Off, 1–6)"), nil, w.hap),
 	)
 	return w, row

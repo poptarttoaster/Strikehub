@@ -1335,6 +1335,17 @@ a separate mechanism that is not yet identified (this doc: section 6,
 Limitation). The user's deliberate 1 kHz polling setting is untouched: no
 code path or test in this change reads, logs or writes it.
 
+**Follow-up (user direction, 2026-12-15, during the physical-test pass).**
+The display-only checkbox added by this fix was removed entirely at the
+user's request: rapid trigger is now slider-only (levels 1–5) in the analog
+card (internal/ui/haptics.go) and in the software-preset editor
+(internal/ui/profiles.go), so no Off affordance is offered anywhere in the
+UI. The daemon-side guard from M6 is unchanged — an off request is still
+bucketed `Unsupported` and the rejected level-0 write is never sent — and
+the settings tab still lists the Off gap under unsupported features. Saved
+configs with `RapidOff=true` load unchanged and the off part is ignored at
+apply time.
+
 ---
 
 ### L1. Source installation docs and the autostart entry — FIXED
