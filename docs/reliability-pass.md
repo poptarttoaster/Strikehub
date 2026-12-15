@@ -357,6 +357,13 @@ window is a no-op, so the extra map is harmless.
 - Trace (`STRIKEHUB_TRACE=1`) confirmed the ordering: `reveal: enter
   map_state=0` → `XMapWindow` → window `IsViewable`; the 200 ms re-assert then
   found `map_state=2` and was a no-op.
+- A literal physical left-click on the tray icon (05:34:16) was recorded
+  end-to-end with `dbus-monitor` + a window-state poller: plasmashell sent
+  `ProvideXdgActivationToken` + `Activate` (exactly one method call, serial
+  40436), the daemon logged exactly one "signalled to open window", one
+  `showWindow`->`reveal` cycle ran, and the window went `IsUnMapped` +
+  `[HIDDEN, SKIP_TASKBAR]` -> `IsViewable` + `[FOCUSED]` with no duplicate GUI
+  process; the re-assert again found `map_state=2` (no-op).
 
 **Harness note.** An early apparent failure was a `dbus-send` artifact:
 fire-and-forget `dbus-send` (no `--print-reply`) emits a D-Bus *signal*, not a
@@ -434,13 +441,18 @@ Environment: Go 1.27.5, `GOFLAGS=-mod=mod GOPROXY=off GOSUMDB=off`,
 2. **Tray UX (findings 12–14):** on KDE Plasma (XWayland): left-click tray
    icon opens the window, right-click menu works, minimize hides to tray and
    the tray icon brings it back; taskbar entry behavior unchanged.
-   — **FIXED + VERIFIED 2026-12-15:** the single-click open bug (window stayed
-   `IsUnMapped`) is fixed by an explicit `XMapWindow` in `reveal()` plus a
-   200 ms re-assert (see "Bug found during hardware verification"). Left-click
-   open verified **4/4** via `SIGUSR1` and **4/4** via a real D-Bus `Activate`
-   method call (the message Plasma sends); right-click menu, minimize-to-tray
-   and taskbar behavior confirmed working. A literal physical tray click is
-   the final confirmation.
+   — **FIXED + VERIFIED 2026-12-15 (incl. physical click):** the single-click
+   open bug (window stayed `IsUnMapped`) is fixed by an explicit `XMapWindow`
+   in `reveal()` plus a 200 ms re-assert (see "Bug found during hardware
+   verification"). Left-click open verified **4/4** via `SIGUSR1` and **4/4**
+   via a real D-Bus `Activate` method call; right-click menu, minimize-to-tray
+   and taskbar behavior confirmed working. A literal physical left-click on the
+   tray icon was then recorded end-to-end (05:34:16): plasmashell sent
+   `ProvideXdgActivationToken` + `Activate` (serials 40435/40436), the daemon
+   logged exactly one "signalled to open window", the GUI ran one
+   `showWindow`->`reveal` cycle (the 200 ms re-assert found `map_state=2`,
+   no-op), and the window went `IsUnMapped [HIDDEN, SKIP_TASKBAR]` ->
+   `IsViewable [FOCUSED]` with no duplicate GUI process. Item complete.
 3. **No-tray accessibility (finding 13):** with no tray host available,
    minimize leaves a normal taskbar entry (window reachable). — pending.
 4. **Wired/wireless polling (finding 5):** with the mouse wired at a 1000 Hz
