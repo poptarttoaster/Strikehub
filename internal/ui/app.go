@@ -249,12 +249,12 @@ type App struct {
 // analogCtrls holds the per-side analog widgets plus their debouncer state.
 type analogCtrls struct {
 	side      int
-	actSlider *widget.Slider
+	actSlider *accentSlider
 	actVal    *canvas.Text
 	rtCheck   *widget.Check
-	rtSlider  *widget.Slider
+	rtSlider  *accentSlider
 	rtVal     *canvas.Text
-	hapSlider *widget.Slider
+	hapSlider *accentSlider
 	hapVal    *canvas.Text
 }
 

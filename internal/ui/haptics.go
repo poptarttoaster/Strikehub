@@ -47,7 +47,7 @@ func (a *App) buildAnalogCtrls(side int) *analogCtrls {
 	c := &analogCtrls{side: side}
 
 	c.actVal = newValueReadout()
-	c.actSlider = widget.NewSlider(1, 10)
+	c.actSlider = newAccentSlider(1, 10)
 	c.actSlider.Step = 1
 	c.actSlider.SetValue(5)
 	c.actSlider.OnChanged = func(v float64) {
@@ -60,7 +60,7 @@ func (a *App) buildAnalogCtrls(side int) *analogCtrls {
 	}
 
 	c.rtVal = newValueReadout()
-	c.rtSlider = widget.NewSlider(1, 5)
+	c.rtSlider = newAccentSlider(1, 5)
 	c.rtSlider.Step = 1
 	c.rtSlider.SetValue(2)
 	c.rtSlider.OnChanged = func(v float64) {
@@ -90,7 +90,7 @@ func (a *App) buildAnalogCtrls(side int) *analogCtrls {
 	}
 
 	c.hapVal = newValueReadout()
-	c.hapSlider = widget.NewSlider(0, 6)
+	c.hapSlider = newAccentSlider(0, 6)
 	c.hapSlider.Step = 1
 	c.hapSlider.SetValue(3)
 	c.hapSlider.OnChanged = func(v float64) {
