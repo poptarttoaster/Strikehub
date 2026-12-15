@@ -1669,6 +1669,19 @@ Dashboard mode selector (house pattern shared with the Buttons and Profiles
 tabs). Fyne layouts do not skip hidden widgets, so the body is swapped
 rather than hidden; hermetic coverage in haptics_test.go.
 
+### 16. DeviceName assembly duplicated a byte at every 16-byte page boundary — FIXED
+Found during the physical pass while chasing the "PRO X2 SUPERSTRIKE"
+log line: a throwaway read-only probe (deleted after use) dumped the raw
+feature 0x0005 bytes — the firmware string is clean (`total=18`, pages
+`"PRO X2 SUPERSTRI"` + `"IKE\0…"`). The assembly loop stepped `off += 15`
+while the device returns 16-byte pages, so consecutive pages overlapped by
+one byte and duplicated it: index 15 (`I`) appeared in both pages, smearing
+the name as "SUPERSTRIIKE" in the connect log, the dashboard label and the
+tray title. A longer name would smear at every boundary. Fixed to step by
+the page size; hermetic coverage in devicename_test.go pins the exact
+hardware case, a three-page name (no boundary duplication), and the
+exact-page-length case, including the requested offset sequence.
+
 ## Physical pass log (2026-12-15, user-assisted)
 
 Results observed on the live device (wireless `046d:40bd` over receiver
@@ -1691,11 +1704,11 @@ what the hardware actually did:
   within ~1 s (state poll reads the device's real mode back: 2);
   battery 92 % with `charging: true` (cable recognised); DPI 800; polling
   quiet afterwards, no `0x08 busy`, no reconnect churn. **Pass.**
-- **Observation (cosmetic, unfiled)**: the firmware's DeviceName string
-  (feature 0x0005) decodes as "PRO X2 SUPERSTRIKE" on every connect today,
-  wireless and wired alike. Either a firmware-side typo or a one-byte
-  assembly artefact; a read-only raw chunk dump would settle it. UI shows
-  whatever the device reports; nothing is hard-coded.
+- **Observation resolved (filed as #16)**: the firmware's DeviceName string
+  (feature 0x0005) is clean on the wire; the extra "I" in "SUPERSTRIKE"
+  came from our 15-byte page step overlapping the device's 16-byte pages.
+  Fixed and hermetically tested; the log/label/tray title now show the
+  correct name after the daemon re-swap.
 
 ## Rollback
 

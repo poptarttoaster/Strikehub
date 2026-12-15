@@ -139,7 +139,14 @@ func (d *Device) DeviceName() (string, error) {
 	}
 	total := int(lenResp[0])
 	var b strings.Builder
-	for off := 0; off < total; off += 15 {
+	// getDeviceName returns 16-byte pages, NUL-padded on the last one
+	// (hardware evidence, review #16: feature index 0x03, total=18, pages at
+	// offsets 0 and 16 — the old 15-byte step made consecutive pages overlap
+	// by one byte and duplicated it, smearing "SUPERSTRIKE" as
+	// "SUPERSTRIIKE"). The offset parameter indexes the string, so the step
+	// must equal the page size.
+	const pageSize = 16
+	for off := 0; off < total; off += pageSize {
 		chunk, err := d.Call(f.Index, 0x01, byte(off)) // getDeviceName(offset)
 		if err != nil {
 			return "", err
