@@ -1531,6 +1531,97 @@ struct-alignment debt left alone, per this pass's convention); `git diff
 
 ---
 
+### L3. Release validation and public claims — FIXED (CI + claims); scenario coverage already closed by the fix commits
+
+**Status: confirmed at `c385d23`.** Three parts, all still true at this
+commit:
+
+- **No CI.** Nothing checked in: no `.github/` directory and no
+  Makefile/CI config in `git ls-files` at the reviewed commit.
+- **Scenario coverage.** The review noted the existing tests did not
+  exercise mixed-device discovery, flash preflight, overlapping tray
+  updates, and device-write ordering. That gap was closed by the fix
+  commits themselves (evidence below) — this commit adds no new Go tests.
+- **Public claims.** README's Status said "Wired and Bluetooth modes should
+  work too". Evidence audit against the repo: wireless is physically
+  verified (hardware checklist); wired was physically exercised for connect
+  and the 1000 Hz ceiling (checklist item 4, the 2026-12-15 cable swap) but
+  its udev-rule topology is journal-evidence only (M5's remaining-
+  limitation note); **Bluetooth has zero evidence anywhere** — no mention
+  in `docs/reliability-pass.md`, no test, and the discovery path targets
+  USB hidraw nodes. The Disclaimer attributed the Logitech artwork but did
+  not document that redistribution permission is unresolved. The README's
+  udev section was audited and is accurate as written (the wired rule is
+  described as "captured from the kernel USB log"), so it was left alone.
+
+**Fix.**
+
+- New `.github/workflows/ci.yml`: `ubuntu-latest` — a runner that permits
+  Unix domain sockets, which the hermetic daemon/API/hidpp suites use —
+  with `setup-go` on `go-version-file: go.mod`, the apt X11/OpenGL headers
+  from the README's build table (cgo for the GUI and tray packages), then
+  `go build ./...`, `go vet ./...`, `go test -count=1 ./...` and
+  `go test -race -count=1 ./...`. No gofmt step: the repo carries
+  pre-existing gofmt debt in files this pass never touches, and a
+  repo-wide gate would fail on them (the per-commit convention is
+  gofmt-on-touched-files, enforced in review, not CI).
+- README Status rewritten to separate the evidence: wireless verified on
+  hardware (the feature list), wired physically exercised for connect and
+  the polling ceiling with the journal-only udev note, and Bluetooth
+  explicitly **untested and pending**. No firmware-version claims are made
+  in the README; firmware-behaviour claims (missing step acks, the live
+  fn6 DPI setter no-op, stale get registers) live in the engineering log
+  with their verification dates.
+- README Disclaimer gained an explicit **artwork-permission pending**
+  paragraph naming the affected files: `internal/ui/superstrike.png`
+  (trimmed from the official product photo), `internal/ui/icon.png` (a
+  128 px crop of it), `internal/tray/icon.png` (derived from it), and
+  `assets/screenshot.png` (the capture shows the artwork). No permission
+  has been sought or granted and no legal conclusion is drawn — the
+  question is flagged, with an invitation for an issue or a
+  remove/replace PR.
+
+**Scenario-coverage evidence (fixed by the H1/M4, H2, M3, M1 commits):**
+
+- Mixed-device discovery: `TestFindMouseDistinctNodesStillAmbiguous`,
+  `TestFindMouseSameNodeDuplicateNotAmbiguous`, `TestBeginConnectAtomic`,
+  `TestConnectAsyncShutdownDuringDiscovery` (`discover_test.go`) plus the
+  `findmouse_test.go` mixed/dual-identity cases.
+- Flash preflight: `TestRestorePreflightLateBadSectorZeroWrites`,
+  `TestRestorePreflightWrongSizeRejected`,
+  `TestRestorePreflightDuplicateMappingRejected`,
+  `TestRestorePreflightInfoUnreadableRejected`,
+  `TestRestoreMidWriteFailureReportsRecovery`,
+  `TestRestoreEnableFlagFailureReportsRecovery` (`restore_test.go`).
+- Overlapping tray: `TestTrayOverlappingReadyAndUpdate`,
+  `TestTrayUpdateBeforeReady`, `TestTrayConcurrentUpdates`,
+  `TestTrayStopDuringBuild`, `TestTrayStopWithoutRun` (`tray_test.go`).
+- Device-write ordering: `TestTxnSerializesDPIWrites`,
+  `TestTxnStaleOpCannotClearNewerPending`, `TestTxnOfflinePathsPreserved`,
+  `TestTxnRateCeilingGuardPreserved` (`txn_test.go`).
+
+**Runner-suitability check.** The suites are headless-safe on a bare
+runner: the tray suite drives a fake backend seam, the daemon/hidpp/api
+suites use socket pairs and temp dirs, and the UI suite is pure widget
+logic — no test creates a window or an X display (no `app.New`/`driver`
+use in any `_test.go`); only the cgo *builds* need the apt headers the
+workflow installs.
+
+**Verification status.** Static: the workflow's four command steps mirror
+commands green locally (Go 1.26.3); end-to-end execution on GitHub
+Actions is impossible in this pass — nothing is pushed — so the first real
+CI run happens on the next push. Fake-device: none added (no Go code
+changed). Physical: none; Bluetooth remains pending hardware verification
+and the artwork question remains pending a rights answer. The live daemon
+and the physical mouse are untouched.
+
+**Gates.** No Go files touched (gofmt n/a); `git diff --check` clean;
+`go build ./...`, `go vet ./...`, `go test -count=1 ./...` and
+`go test -race -count=1 ./...` re-run green; both native builds compile to
+`/tmp/opencode/l3-check/` as a baseline re-check.
+
+---
+
 ## Rollback
 
 The live installation is untouched and remains the source of truth:

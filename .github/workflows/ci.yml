@@ -1,0 +1,44 @@
+# StrikeHub CI (review L3): native builds, vet, tests and race tests on a
+# Linux runner. GitHub-hosted ubuntu runners allow Unix domain sockets,
+# which the daemon/API/hidpp hermetic tests use. The GUI and tray packages
+# need cgo plus the X11/OpenGL development headers GLFW links against — the
+# same dependency list as the README's build-from-source table.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libx11-dev libxrandr-dev libxinerama-dev libxi-dev \
+            libxcursor-dev libxxf86vm-dev libgl1-mesa-dev
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test -count=1 ./...
+
+      - name: Race tests
+        run: go test -race -count=1 ./...

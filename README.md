@@ -130,10 +130,16 @@ writes a standard XDG autostart entry under the same base
 
 ## Status
 
-Verified on a physical **PRO X2 SUPERSTRIKE** over the LIGHTSPEED receiver:
-onboard-profile writes, DPI, polling rate (measured on-device), haptics,
-button remapping, battery, tray, autostart, and GUI. Wired and Bluetooth modes
-should work too; if one isn't detected, open an issue with your output.
+Verified on a physical **PRO X2 SUPERSTRIKE**: wireless over the LIGHTSPEED
+receiver (`046d:40bd`) covers onboard-profile writes, DPI, polling rate
+(measured on-device), haptics, button remapping, battery, tray, autostart,
+and GUI. Wired (direct USB-C, `046d:c0a8`) was exercised on the physical
+device for connect and the 1000 Hz polling ceiling; its udev rule is
+journal-evidence only, not a live topology probe (engineering-log detail).
+**Bluetooth is untested and pending**: discovery targets USB hidraw devices
+and no Bluetooth verification exists in this repository. If a mode isn't
+detected, open an issue with your output — reports from untested
+transports are especially welcome.
 
 ## Credits & acknowledgements
 
@@ -172,7 +178,19 @@ compatibility. The PRO X2 SUPERSTRIKE product artwork shown in the app and in
 this repository — including the window and tray icons derived from it — is
 © Logitech and is included solely for product identification; no Logitech
 software, firmware, or other copyrighted material is included or
-redistributed. The protocol was reverse-engineered for interoperability with
+redistributed.
+
+Whether redistributing that artwork is permitted is **unresolved — flagged
+as pending**: no permission has been sought or granted, and no legal
+conclusion is drawn here. The affected files are
+`internal/ui/superstrike.png` (device artwork trimmed from the official
+product photo), `internal/ui/icon.png` (a 128 px crop of it),
+`internal/tray/icon.png` (the tray icon derived from it), and
+`assets/screenshot.png` (a capture that shows the artwork). An issue or
+pull request that resolves the question — including by removing or
+replacing the files — is welcome.
+
+The protocol was reverse-engineered for interoperability with
 hardware the author owns. StrikeHub writes to your mouse's onboard memory;
 it is careful (CRC-verified writes, read-back), but the software is provided
 "as is", without warranty of any kind — use at your own risk.
