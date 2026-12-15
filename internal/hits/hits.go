@@ -27,6 +27,10 @@
 //
 // The encoder reproduces the canonical G HUB layout (flag 0x10 + b4=actR
 // when RT-R is disabled) so codes stay interchangeable with G HUB.
+//
+// The record layout, level-to-byte mappings, and value ranges were
+// cross-checked against public G HUB captures documented by kazehana99k's
+// superstrike-hits; see the README credits.
 package hits
 
 import (

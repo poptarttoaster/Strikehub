@@ -1,0 +1,127 @@
+# StrikeHub
+
+A native Linux control app for the **Logitech PRO X2 SUPERSTRIKE** — onboard
+profiles, DPI, polling rate, haptics, and button remapping — with a background
+daemon, a system-tray icon, and a dark Fyne GUI. No Wine, no cloud account, no
+G HUB.
+
+![StrikeHub](assets/screenshot.png)
+
+StrikeHub is built on the
+[linux-superstrike](https://github.com/k4z-1337/linux-superstrike) baseline by
+**mclol0** (account now **k4z-1337**): the HID++ protocol layer in
+`internal/hidpp` derives directly from that project. On top of it, StrikeHub
+adds a daemon + tray + GUI stack and a 14-point reliability pass verified
+against real hardware — the full engineering log is in
+[`docs/reliability-pass.md`](docs/reliability-pass.md).
+
+## Features
+
+- **Onboard profiles** — manage all 5 onboard profiles: per-profile DPI (X/Y),
+  polling rate, enable/disable, set-active, rename. Writes go to the mouse's
+  onboard memory (CRC-verified, read back), so settings survive replug, wake,
+  and reboot.
+- **Polling rate** — 125–8000 Hz. The device is capped at 1000 Hz wired;
+  wireless goes up to 8000 Hz.
+- **Haptics** — analog-trigger click haptics, actuation point, and rapid
+  trigger (HID++ feature `0x1B0C`, HITS code format).
+- **Button remapping** — remap any button to another mouse button, a keyboard
+  key (with Ctrl/Shift/Alt/Super), a media key, a built-in function (DPI /
+  profile cycle, etc.), or disable it.
+- **Live dashboard** — battery, firmware, connection mode, active profile.
+- **Tray + autostart** — the daemon owns the tray icon; one click opens the
+  GUI. Autostart at login is a toggle in the app.
+- **Scriptable API** — JSON over a Unix domain socket
+  (`$XDG_RUNTIME_DIR/strikehub.sock`, method-as-path), e.g.:
+  `curl --unix-socket "$XDG_RUNTIME_DIR/strikehub.sock" http://localhost/GetState`.
+
+## Install
+
+### Build from source
+
+Requires Go 1.26+. The daemon is pure Go; the GUI needs cgo with X11 and
+OpenGL development headers (e.g. `libx11-dev`, `libgl1-mesa-dev`, or your
+distro's `xorg-dev` equivalent).
+
+```sh
+git clone https://github.com/poptarttoaster/strikehub
+cd strikehub
+go build -o bin/strikehubd ./cmd/strikehubd
+go build -o bin/strikehub-gui ./cmd/strikehub-gui
+```
+
+### Mouse permissions (one-time udev rule)
+
+StrikeHub talks to the mouse over `/dev/hidraw*`. Grant your user access with
+a udev rule numbered **below 73** — systemd's `73-seat-late.rules` is what
+turns the `uaccess` tag into a per-user ACL, and udev applies rules in lexical
+order, so a `99-` rule sets the tag too late:
+
+```sh
+sudo tee /etc/udev/rules.d/70-logitech-superstrike.rules >/dev/null <<'EOF'
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="046d", MODE="0660", TAG+="uaccess"
+EOF
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+
+Then replug the dongle (or reboot).
+
+### Run
+
+```sh
+./bin/strikehubd
+```
+
+The daemon registers the tray icon and spawns the GUI hidden; click the tray
+icon to open it. Config lives in `~/.config/strikehub`; autostart can be
+enabled from the GUI.
+
+## Status
+
+Verified on a physical **PRO X2 SUPERSTRIKE** over the LIGHTSPEED receiver:
+onboard-profile writes, DPI, polling rate (measured on-device), haptics,
+button remapping, battery, tray, autostart, and GUI. Wired and Bluetooth modes
+should work too; if one isn't detected, open an issue with your output.
+
+## Credits & acknowledgements
+
+StrikeHub stands on these projects and people:
+
+- **[linux-superstrike](https://github.com/k4z-1337/linux-superstrike)** by
+  **mclol0** (now **k4z-1337**) — the baseline this project is built on.
+  Several files in `internal/hidpp` are verbatim copies of its protocol layer;
+  others are extended versions. Its reverse-engineering work made StrikeHub
+  possible. MIT.
+- **[superstrike-hits](https://github.com/kazehana99k/Logitech-PRO-X2-SUPERSTRIKE-Linux-haptics-actuation-control-)**
+  by **kazehana99k** — informed the analog-button (`0x1B0C`) protocol
+  knowledge: record format, level-to-byte mappings, and value ranges. MIT.
+- **[Solaar](https://github.com/pwr-Solaar/Solaar)** and
+  **[libratbag](https://github.com/libratbag/libratbag)** — general HID++ 2.0
+  reference; cited in code comments where wire formats were decoded. No code
+  from either project is included.
+- Built with [Fyne](https://fyne.io),
+  [fyne.io/systray](https://github.com/fyne-io/systray), and
+  [godbus](https://github.com/godbus/dbus).
+
+StrikeHub was developed collaboratively with an AI coding assistant.
+
+## Disclaimer
+
+This is an **unofficial** community project. It is **not affiliated with,
+authorized by, or endorsed by Logitech**. "Logitech", "G PRO", "PRO X2
+SUPERSTRIKE", "LIGHTSPEED" and related names are trademarks of their
+respective owners and are used here only nominatively, to describe hardware
+compatibility. The PRO X2 SUPERSTRIKE product artwork shown in the app and in
+this repository is © Logitech and is included solely for product
+identification; no Logitech software, firmware, or other copyrighted material
+is included or redistributed. The protocol was reverse-engineered for
+interoperability with hardware the author owns. StrikeHub writes to your
+mouse's onboard memory; it is careful (CRC-verified writes, read-back), but
+the software is provided "as is", without warranty of any kind — use at your
+own risk.
+
+## License
+
+[MIT](LICENSE) — Copyright (c) 2026 mclol0 (baseline protocol layer) and
+(c) 2026 poptarttoaster (StrikeHub). See [LICENSE](LICENSE).

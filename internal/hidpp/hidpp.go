@@ -6,6 +6,10 @@
 // names a *feature index* and a *function* within that feature; the device
 // replies with a report echoing the same indices plus our software id so we
 // can correlate it against asynchronous notifications on the same node.
+//
+// The protocol layer derives from linux-superstrike
+// (https://github.com/k4z-1337/linux-superstrike), Copyright (c) 2026 mclol0,
+// MIT License; see the repository LICENSE and README credits.
 package hidpp
 
 import (

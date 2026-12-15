@@ -1,3 +1,7 @@
+// This file is derived from an extended version of linux-superstrike
+// (https://github.com/k4z-1337/linux-superstrike), Copyright (c) 2026 mclol0,
+// MIT License - see the repository LICENSE and README credits.
+
 package hidpp
 
 import (
