@@ -10,7 +10,8 @@ G HUB.
 StrikeHub is built on the
 [linux-superstrike](https://github.com/k4z-1337/linux-superstrike) baseline by
 **mclol0** (account now **k4z-1337**): the HID++ protocol layer in
-`internal/hidpp` derives directly from that project. On top of it, StrikeHub
+`internal/hidpp` and the GUI's visual foundation in `internal/ui` derive
+directly from that project. On top of it, StrikeHub
 adds a daemon + tray + GUI stack and a 14-point reliability pass verified
 against real hardware — the full engineering log is in
 [`docs/reliability-pass.md`](docs/reliability-pass.md).
@@ -98,7 +99,9 @@ StrikeHub stands on these projects and people:
 - **[linux-superstrike](https://github.com/k4z-1337/linux-superstrike)** by
   **mclol0** (now **k4z-1337**) — the baseline this project is built on.
   Several files in `internal/hidpp` are verbatim copies of its protocol layer;
-  others are extended versions. Its reverse-engineering work made StrikeHub
+  others are extended versions. Its baseline Fyne GUI is likewise the source
+  of the theme, the battery gauge, and the tab/layout code that `internal/ui`
+  was split and reworked from. Its reverse-engineering work made StrikeHub
   possible. MIT.
 - **[superstrike-hits](https://github.com/kazehana99k/Logitech-PRO-X2-SUPERSTRIKE-Linux-haptics-actuation-control-)**
   by **kazehana99k** — informed the analog-button (`0x1B0C`) protocol
@@ -123,15 +126,15 @@ authorized by, or endorsed by Logitech**. "Logitech", "G PRO", "PRO X2
 SUPERSTRIKE", "LIGHTSPEED" and related names are trademarks of their
 respective owners and are used here only nominatively, to describe hardware
 compatibility. The PRO X2 SUPERSTRIKE product artwork shown in the app and in
-this repository is © Logitech and is included solely for product
-identification; no Logitech software, firmware, or other copyrighted material
-is included or redistributed. The protocol was reverse-engineered for
-interoperability with hardware the author owns. StrikeHub writes to your
-mouse's onboard memory; it is careful (CRC-verified writes, read-back), but
-the software is provided "as is", without warranty of any kind — use at your
-own risk.
+this repository — including the window and tray icons derived from it — is
+© Logitech and is included solely for product identification; no Logitech
+software, firmware, or other copyrighted material is included or
+redistributed. The protocol was reverse-engineered for interoperability with
+hardware the author owns. StrikeHub writes to your mouse's onboard memory;
+it is careful (CRC-verified writes, read-back), but the software is provided
+"as is", without warranty of any kind — use at your own risk.
 
 ## License
 
-[MIT](LICENSE) — Copyright (c) 2026 mclol0 (baseline protocol layer) and
-(c) 2026 poptarttoaster (StrikeHub). See [LICENSE](LICENSE).
+[MIT](LICENSE) — Copyright (c) 2026 mclol0 (baseline protocol layer and GUI
+foundation) and (c) 2026 poptarttoaster (StrikeHub). See [LICENSE](LICENSE).

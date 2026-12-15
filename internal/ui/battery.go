@@ -1,3 +1,8 @@
+// This file is copied, with minor changes, from linux-superstrike's
+// internal/ui/battery.go (https://github.com/k4z-1337/linux-superstrike),
+// Copyright (c) 2026 mclol0, MIT License - see the repository LICENSE and
+// README credits.
+
 package ui
 
 import (

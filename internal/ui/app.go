@@ -3,6 +3,10 @@
 // StrikeHub daemon over its Unix-domain JSON API, so the daemon stays the
 // single owner of device state and the tray keeps working when this window
 // is closed.
+//
+// Portions of this file (the tab scaffold and several small layout helpers)
+// are derived from linux-superstrike's internal/ui/ui.go, Copyright (c) 2026
+// mclol0, MIT License - see the repository LICENSE and README credits.
 package ui
 
 import (
@@ -39,8 +43,8 @@ var superstrikePNG []byte
 
 // Window icon is a rasterized PNG: Fyne's SVG-to-window-icon path silently
 // produces nothing on this stack, and oversized PNGs (256px) also fail to
-// land in _NET_WM_ICON. icon.png is rendered at 128px from icon.svg, which
-// is kept only as the design source.
+// land in _NET_WM_ICON. icon.png is a 128px crop of the product photo above
+// (transparent background); the tray embeds its own 64px copy.
 //
 //go:embed icon.png
 var iconPNG []byte
