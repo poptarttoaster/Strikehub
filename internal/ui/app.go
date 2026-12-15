@@ -10,12 +10,12 @@
 package ui
 
 import (
-	"os"
-	"os/signal"
 	_ "embed"
 	"fmt"
 	"image"
 	"image/color"
+	"os"
+	"os/signal"
 	"strings"
 	"sync"
 	"syscall"
@@ -258,10 +258,19 @@ type App struct {
 	anaL    *analogCtrls
 	anaR    *analogCtrls
 	anaDe   [2]*debouncer
-	assignBox  *fyne.Container
-	assignHint *widget.Label
-	buttons    []buttonView
-	assignSlot int
+	// haptics tab body: swapped between the slider cards and the
+	// onboard-mode explanation (fyne layouts do not skip hidden widgets,
+	// so hiding would leave dead space). The card grid stays built and
+	// just leaves the body while the explanation is shown.
+	hapBody       *fyne.Container
+	hapCards      fyne.CanvasObject
+	hapExplain    *widget.Label
+	capsNote      *widget.Label
+	hapView       int
+	assignBox     *fyne.Container
+	assignHint    *widget.Label
+	buttons       []buttonView
+	assignSlot    int
 	focusedAssign int
 
 	// settings

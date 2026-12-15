@@ -10,11 +10,21 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
+// Haptics tab view states. In onboard mode the analog settings cannot reach
+// the mouse (review #15), so the sliders are replaced by an explanation
+// rather than offered as a no-op.
+const (
+	hapticsViewSoftware = iota // slider cards + capability footnote
+	hapticsViewOnboard         // explanation pointing at the mode selector
+)
+
 // buildHaptics is the analog-click editor: actuation point, rapid trigger and
 // click haptics for the left and right Superstrike buttons. The two buttons
 // sit side by side; each card stacks the three settings as parallel groups —
 // an uppercase caption with a large accent readout on the right, slider
-// body underneath — separated by thin rules.
+// body underneath — separated by thin rules. The whole body swaps between
+// the cards (software mode) and an explanation (onboard mode); fyne layouts
+// do not skip hidden widgets, so hiding would leave dead space.
 func (a *App) buildHaptics() fyne.CanvasObject {
 	a.updaters = append(a.updaters, a.updateHaptics)
 
@@ -25,21 +35,37 @@ func (a *App) buildHaptics() fyne.CanvasObject {
 	a.anaL = a.buildAnalogCtrls(0)
 	a.anaR = a.buildAnalogCtrls(1)
 
-	capsNote := wrapText(widget.NewLabel(
+	a.capsNote = wrapText(widget.NewLabel(
 		"Ranges are read from the device's analog-button feature (0x1B0C): " +
 			"actuation 1–10, rapid trigger 1–5, click haptics 0–6 (0 = Off). " +
-			"Changes apply live and persist in the active onboard profile."))
-	capsNote.TextStyle = fyne.TextStyle{Italic: true}
+			"Changes apply live and persist in StrikeHub's software config."))
+	a.capsNote.TextStyle = fyne.TextStyle{Italic: true}
 
-	return container.NewVScroll(container.NewPadded(container.NewVBox(
-		a.anaHint,
-		layoutGap(10),
+	a.hapCards = container.NewVBox(
 		container.NewGridWithColumns(2,
 			container.NewPadded(a.analogCard(a.anaL, "Left click")),
 			container.NewPadded(a.analogCard(a.anaR, "Right click")),
 		),
 		layoutGap(14),
-		capsNote,
+		a.capsNote,
+	)
+
+	a.hapExplain = wrapText(widget.NewLabel(
+		"Haptics settings cannot be changed while the mouse runs in Onboard mode: " +
+			"the onboard profiles do not carry actuation, rapid trigger or click-haptics " +
+			"settings that StrikeHub can verify writing, so the sliders stay in Software " +
+			"mode. Your values are kept in StrikeHub's config either way — switch the mode " +
+			"selector on the Dashboard to Software, and the sliders appear here and apply " +
+			"to the mouse live."))
+	a.hapExplain.TextStyle = fyne.TextStyle{Italic: true}
+
+	a.hapBody = container.NewVBox(a.hapExplain) // placeholder; updateHaptics swaps
+	a.hapView = hapticsViewOnboard
+
+	return container.NewVScroll(container.NewPadded(container.NewVBox(
+		a.anaHint,
+		layoutGap(10),
+		a.hapBody,
 	)))
 }
 
@@ -161,6 +187,7 @@ func (a *App) scheduleAnalog(c *analogCtrls) {
 // ---------------------------------------------------------------------------
 
 func (a *App) updateHaptics(s stateSnapshot) {
+	a.setHapticsView(s.Mode)
 	if s.Analog == nil {
 		return
 	}
@@ -179,6 +206,27 @@ func (a *App) updateHaptics(s stateSnapshot) {
 	a.applyAnalogCaps(a.anaR, maxAct, maxRt, maxHap)
 	a.applyAnalogSet(a.anaL, s.Analog.L)
 	a.applyAnalogSet(a.anaR, s.Analog.R)
+}
+
+// setHapticsView swaps the tab body between the slider cards and the
+// onboard-mode explanation. The slider values stay in sync underneath (the
+// update path still runs), so switching back to software mode shows the
+// stored values immediately.
+func (a *App) setHapticsView(mode int) {
+	view := hapticsViewOnboard
+	if mode == 2 { // store.ModeSoftware; the ui package mirrors the daemon constants
+		view = hapticsViewSoftware
+	}
+	if view == a.hapView {
+		return
+	}
+	a.hapView = view
+	if view == hapticsViewSoftware {
+		a.hapBody.Objects = []fyne.CanvasObject{a.hapCards}
+	} else {
+		a.hapBody.Objects = []fyne.CanvasObject{a.hapExplain}
+	}
+	a.hapBody.Refresh()
 }
 
 func (a *App) applyAnalogCaps(c *analogCtrls, maxAct, maxRt, maxHap int) {

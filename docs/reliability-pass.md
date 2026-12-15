@@ -1633,6 +1633,32 @@ and the physical mouse are untouched.
 
 ---
 
+## Follow-up findings (physical pass, post-review)
+
+### 13. Transient `0x08 busy` on idempotent reads triggers a full reconnect — OPEN
+Old-binary journal shows two transient `device error 0x08 (busy)` events on
+read-only queries (15:42, 16:58); each one took the device-lost path and cost
+a 5–11 s outage. Planned fix: bounded retry-with-backoff for idempotent reads
+only — fn parity is *not* a reliable read/write discriminator (the analog
+setter and getDeviceName share fn 0x01), so the retry must hang off
+explicitly read-marked call paths. Awaiting reproduction on the new builds;
+the no-automatic-repetition doctrine for uncertain flash writes is untouched.
+
+### 14. Haptics footnote over-claims where changes persist — FIXED
+The tab footnote said changes "persist in the active onboard profile".
+Software mode persists to StrikeHub's config.json plus a live device write;
+onboard mode persists to config.json only (an onboard-sector write for analog
+is not firmware-verified and is deliberately skipped). The footnote is now
+per-mode, and the onboard-mode body carries the full explanation (#15).
+
+### 15. Onboard mode offered Haptics sliders that cannot reach the mouse — FIXED
+In onboard mode a slider move stores config and returns a warning, but
+nothing on the mouse changes — a confusing no-op. The Haptics tab now shows
+an explanation instead of the sliders in onboard mode, pointing at the
+Dashboard mode selector (house pattern shared with the Buttons and Profiles
+tabs). Fyne layouts do not skip hidden widgets, so the body is swapped
+rather than hidden; hermetic coverage in haptics_test.go.
+
 ## Rollback
 
 The live installation is untouched and remains the source of truth:

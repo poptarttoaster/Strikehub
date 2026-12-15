@@ -288,7 +288,11 @@ func (a *App) focusAnalog(side int) {
 	if side == 1 {
 		name = "RIGHT CLICK"
 	}
-	a.anaHint.SetText("Adjusting " + name + " — actuation, rapid trigger and haptics below.")
+	if a.hapView == hapticsViewOnboard {
+		a.anaHint.SetText("Onboard mode — actuation, rapid trigger and haptics are adjusted in Software mode (Dashboard mode selector); see the Haptics tab.")
+	} else {
+		a.anaHint.SetText("Adjusting " + name + " — actuation, rapid trigger and haptics below.")
+	}
 }
 
 func (a *App) focusWheel() {
