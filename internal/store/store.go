@@ -183,8 +183,11 @@ func (c *Config) normalize() {
 	if c.DefaultSlot < 1 {
 		c.DefaultSlot = 1
 	}
-	if c.ActiveSoftware == 0 && len(c.SoftwareProfiles) > 0 {
-		c.ActiveSoftware = -1 // 0 means "unset" in JSON; normalize to none
+	// ActiveSoftware indexes SoftwareProfiles with -1 meaning "none".
+	// Index 0 is a valid active profile (the daemon assigns 0-based
+	// indices), so only out-of-range or stale indices normalize to none.
+	if c.ActiveSoftware >= len(c.SoftwareProfiles) {
+		c.ActiveSoftware = -1
 	}
 	if c.Locked && c.LockedSlot < 1 {
 		c.LockedSlot = c.DefaultSlot

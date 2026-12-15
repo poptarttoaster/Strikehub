@@ -1,0 +1,336 @@
+package store
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// useTempDir points the config directory at a fresh temp dir for one test.
+// Every store entry point resolves through Dir(), so this isolates the test
+// from the real ~/.config/strikehub.
+func useTempDir(t *testing.T) string {
+	t.Helper()
+	base := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", base)
+	dir, err := Dir()
+	if err != nil {
+		t.Fatalf("Dir: %v", err)
+	}
+	return dir
+}
+
+func TestConfigRoundTrip(t *testing.T) {
+	useTempDir(t)
+	cfg := DefaultConfig()
+	cfg.Mode = ModeSoftware
+	cfg.Software.DPIX = 1600
+	cfg.Software.DPIY = 1600
+	cfg.Software.RateHz = 8000
+	cfg.Software.AnalogL = AnalogSet{Actuation: 2, Rapid: 3, Haptics: 4}
+	cfg.Locked = true
+	cfg.LockedSlot = 3
+	cfg.Autostart = true
+	cfg.SoftwareProfiles = []SoftwareProfile{{Name: "fps", Software: Software{RateHz: 1000}}}
+	cfg.ActiveSoftware = 0
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	got, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if got.Mode != cfg.Mode || got.Software.RateHz != 8000 || got.Software.DPIX != 1600 {
+		t.Errorf("round trip lost fields: %+v", got)
+	}
+	if !got.Locked || got.LockedSlot != 3 || !got.Autostart {
+		t.Errorf("lock/autostart lost: %+v", got)
+	}
+	if len(got.SoftwareProfiles) != 1 || got.SoftwareProfiles[0].Name != "fps" || got.ActiveSoftware != 0 {
+		t.Errorf("software profiles lost: %+v", got.SoftwareProfiles)
+	}
+	if got.Software.AnalogL != cfg.Software.AnalogL {
+		t.Errorf("analog lost: %+v", got.Software.AnalogL)
+	}
+}
+
+func TestMissingConfigYieldsDefaults(t *testing.T) {
+	useTempDir(t)
+	cfg, note, err := LoadConfigWithRecovery()
+	if err != nil {
+		t.Fatalf("fresh install must not error: %v", err)
+	}
+	if note != "" {
+		t.Errorf("fresh install must not produce a note: %q", note)
+	}
+	if cfg.Mode != ModeOnboard || cfg.LastActiveSlot != 1 {
+		t.Errorf("unexpected defaults: %+v", cfg)
+	}
+}
+
+func TestCorruptConfigQuarantined(t *testing.T) {
+	dir := useTempDir(t)
+	garbage := []byte("{not valid json")
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), garbage, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, note, err := LoadConfigWithRecovery()
+	if err != nil {
+		t.Fatalf("corrupt config must recover with defaults, not error: %v", err)
+	}
+	if cfg.Mode != ModeOnboard {
+		t.Errorf("expected defaults after recovery, got %+v", cfg)
+	}
+	if !strings.Contains(note, "corrupt") || !strings.Contains(note, "config.corrupt-") {
+		t.Errorf("note should describe quarantine: %q", note)
+	}
+	// The corrupt file must be gone from config.json and preserved aside.
+	if _, err := os.Stat(filepath.Join(dir, "config.json")); !os.IsNotExist(err) {
+		t.Errorf("config.json should have been moved aside, stat err=%v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found string
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "config.corrupt-") {
+			found = e.Name()
+		}
+	}
+	if found == "" {
+		t.Fatalf("no config.corrupt-* quarantine file in %v", entries)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, found))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != string(garbage) {
+		t.Errorf("quarantined file content mismatch: %q", data)
+	}
+}
+
+// TestRate8000SurvivesNormalization is the persistence side of review
+// finding 5: a desired 8000 Hz wireless rate must never be clamped away by
+// the store (the wired ceiling defers the apply instead).
+func TestRate8000SurvivesNormalization(t *testing.T) {
+	useTempDir(t)
+	cfg := DefaultConfig()
+	cfg.Software.RateHz = 8000
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Software.RateHz != 8000 {
+		t.Errorf("desired 8000 Hz was clamped to %d", got.Software.RateHz)
+	}
+	// A nonsense rate normalizes to the 1000 Hz default, not to 8000.
+	cfg.Software.RateHz = 777
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err = LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Software.RateHz != 1000 {
+		t.Errorf("invalid rate should normalize to 1000, got %d", got.Software.RateHz)
+	}
+}
+
+// TestActiveSoftwareNormalization pins the persistence semantics the daemon
+// relies on: it assigns 0-based profile indices with -1 for "none", so a
+// saved index of 0 must survive as "profile 0 active" — only stale or
+// out-of-range indices normalize to none.
+func TestActiveSoftwareNormalization(t *testing.T) {
+	useTempDir(t)
+	cfg := DefaultConfig()
+	cfg.SoftwareProfiles = []SoftwareProfile{{Name: "a"}, {Name: "b"}}
+
+	for _, tc := range []struct{ in, want int }{
+		{0, 0},   // first profile active — the case the old rule broke
+		{1, 1},   // second profile active
+		{-1, -1}, // none
+		{7, -1},  // stale index beyond the profile count
+	} {
+		cfg.ActiveSoftware = tc.in
+		if err := SaveConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+		got, err := LoadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.ActiveSoftware != tc.want {
+			t.Errorf("ActiveSoftware %d round-tripped to %d, want %d", tc.in, got.ActiveSoftware, tc.want)
+		}
+	}
+	// With no profiles at all, nothing can be active.
+	cfg.SoftwareProfiles = nil
+	cfg.ActiveSoftware = 0
+	if err := SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ActiveSoftware != -1 {
+		t.Errorf("index 0 with no profiles must normalize to none, got %d", got.ActiveSoftware)
+	}
+}
+
+func TestBackupRoundTrip(t *testing.T) {
+	useTempDir(t)
+	cfg := DefaultConfig()
+	cfg.Mode = ModeOnboard
+	cfg.LockedSlot = 2
+	raw := make([]byte, 64)
+	for i := range raw {
+		raw[i] = byte(i + 1)
+	}
+	ps := ProfileSector{
+		Slot: 1, Sector: 1, Enabled: true, Name: "profile one",
+		RawB64: base64.StdEncoding.EncodeToString(raw),
+	}
+	path, err := SaveBackup(cfg, []ProfileSector{ps})
+	if err != nil {
+		t.Fatalf("SaveBackup: %v", err)
+	}
+	bf, err := LoadBackup(filepath.Base(path))
+	if err != nil {
+		t.Fatalf("LoadBackup: %v", err)
+	}
+	if bf.Kind != "strikehub-backup" || bf.Version != currentVersion {
+		t.Errorf("unexpected backup header: %+v", bf)
+	}
+	if bf.Config.Mode != ModeOnboard || bf.Config.LockedSlot != 2 {
+		t.Errorf("config lost in backup: %+v", bf.Config)
+	}
+	if len(bf.Profiles) != 1 {
+		t.Fatalf("expected 1 profile sector, got %d", len(bf.Profiles))
+	}
+	got, err := base64.StdEncoding.DecodeString(bf.Profiles[0].RawB64)
+	if err != nil || string(got) != string(raw) {
+		t.Errorf("sector payload mismatch (err=%v)", err)
+	}
+	if bf.Profiles[0].Name != "profile one" || !bf.Profiles[0].Enabled {
+		t.Errorf("sector metadata lost: %+v", bf.Profiles[0])
+	}
+}
+
+func TestLoadBackupRejectsMalformed(t *testing.T) {
+	dir := useTempDir(t)
+	write := func(t *testing.T, name string, v any) {
+		t.Helper()
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	goodSector := ProfileSector{Slot: 1, Sector: 1, Enabled: true, Name: "x",
+		RawB64: base64.StdEncoding.EncodeToString(make([]byte, 16))}
+
+	t.Run("path separator", func(t *testing.T) {
+		if _, err := LoadBackup("../outside.json"); err == nil {
+			t.Error("backup name with a separator must be rejected")
+		}
+		if _, err := LoadBackup("sub/backup.json"); err == nil {
+			t.Error("backup name with a separator must be rejected")
+		}
+	})
+	t.Run("corrupt json", func(t *testing.T) {
+		if err := os.WriteFile(filepath.Join(dir, "backup-corrupt.json"), []byte("not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadBackup("backup-corrupt.json"); err == nil {
+			t.Error("corrupt backup must be rejected")
+		}
+	})
+	t.Run("wrong kind", func(t *testing.T) {
+		write(t, "backup-kind.json", BackupFile{Kind: "something-else", Version: 1})
+		if _, err := LoadBackup("backup-kind.json"); err == nil {
+			t.Error("wrong kind must be rejected")
+		}
+	})
+	t.Run("bad version", func(t *testing.T) {
+		write(t, "backup-ver.json", BackupFile{Kind: "strikehub-backup", Version: 99})
+		if _, err := LoadBackup("backup-ver.json"); err == nil {
+			t.Error("future version must be rejected")
+		}
+	})
+	t.Run("invalid mode", func(t *testing.T) {
+		write(t, "backup-mode.json", BackupFile{Kind: "strikehub-backup", Version: 1,
+			Config: Config{Mode: 42}})
+		if _, err := LoadBackup("backup-mode.json"); err == nil {
+			t.Error("invalid mode must be rejected")
+		}
+	})
+	t.Run("slot out of range", func(t *testing.T) {
+		bad := goodSector
+		bad.Slot = onboardSlotMax + 1
+		write(t, "backup-slot.json", BackupFile{Kind: "strikehub-backup", Version: 1,
+			Config: Config{Mode: ModeOnboard}, Profiles: []ProfileSector{bad}})
+		if _, err := LoadBackup("backup-slot.json"); err == nil {
+			t.Error("slot beyond the device count must be rejected")
+		}
+	})
+	t.Run("sector out of range", func(t *testing.T) {
+		bad := goodSector
+		bad.Sector = 0
+		write(t, "backup-sector.json", BackupFile{Kind: "strikehub-backup", Version: 1,
+			Config: Config{Mode: ModeOnboard}, Profiles: []ProfileSector{bad}})
+		if _, err := LoadBackup("backup-sector.json"); err == nil {
+			t.Error("sector 0 must be rejected")
+		}
+	})
+	t.Run("bad base64", func(t *testing.T) {
+		bad := goodSector
+		bad.RawB64 = "not-base64!!"
+		write(t, "backup-b64.json", BackupFile{Kind: "strikehub-backup", Version: 1,
+			Config: Config{Mode: ModeOnboard}, Profiles: []ProfileSector{bad}})
+		if _, err := LoadBackup("backup-b64.json"); err == nil {
+			t.Error("invalid base64 payload must be rejected")
+		}
+	})
+	t.Run("empty payload", func(t *testing.T) {
+		bad := goodSector
+		bad.RawB64 = ""
+		write(t, "backup-empty.json", BackupFile{Kind: "strikehub-backup", Version: 1,
+			Config: Config{Mode: ModeOnboard}, Profiles: []ProfileSector{bad}})
+		if _, err := LoadBackup("backup-empty.json"); err == nil {
+			t.Error("empty sector payload must be rejected")
+		}
+	})
+}
+
+func TestListBackups(t *testing.T) {
+	useTempDir(t)
+	cfg := DefaultConfig()
+	for i := 0; i < 2; i++ {
+		if _, err := SaveBackup(cfg, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names, err := ListBackups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 2 {
+		t.Fatalf("expected 2 backups, got %v", names)
+	}
+	for _, n := range names {
+		if !strings.HasPrefix(n, "backup-") || !strings.HasSuffix(n, ".json") {
+			t.Errorf("unexpected backup name %q", n)
+		}
+	}
+}
