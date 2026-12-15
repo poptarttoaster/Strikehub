@@ -670,6 +670,96 @@ would be a user decision, not a guess in code.
 
 ---
 
+### H2. Full restore can corrupt flash; recovery path is unreliable — FIXED
+
+**Status: confirmed at `c385d23`, still applies.** Traced before editing:
+
+- `ops.go restore()` created the recovery backup in one `withDevice`
+  session, then wrote sectors in a *second* session — the backup and the
+  mutation could land on different devices if the mouse re-enumerated
+  between them.
+- The restore preflight was conditional on `ProfileInfo` succeeding (its
+  failure silently skipped range validation), never compared the decoded
+  payload length to the device's `SectorSize`, and never verified the
+  backup's original CRC. `hidpp.writeSector` *recomputes* the trailing
+  checksum over whatever bytes it is handed, so a corrupted payload was
+  "repaired" into a valid CRC and baked into flash. A corrupt sector late
+  in the list could fail after earlier sectors were already written.
+- `store.Validate` accepted duplicate slot/sector mappings — two entries
+  claiming one slot would silently overwrite each other on restore.
+- `profiles.go ImportProfile` checked kind and `len(raw) >= 4` only: no
+  version gate (the export stamps `"version": 1`, the import ignored it),
+  no exact size check, no CRC check.
+- The recovery snapshot used unchecked `ReadSector` (no CRC verification),
+  and the backup's `Enabled` flags were never restored — they live in the
+  control sector and are written via `SetProfileEnabled`.
+
+**Implemented fix.** One session, whole-document preflight, precise errors:
+
+- `hidpp.VerifySectorCRC(raw)` exported: verifies the payload's trailing
+  CRC-16/CCITT-FALSE against the payload itself. `writeSector`'s recompute
+  stays as-is (it is identity for valid input); verification now happens
+  *before* the write, so a corrupt payload can never be repaired into flash.
+- `store.Validate` rejects duplicate slot/sector mappings (the named
+  deficiency). It deliberately does *not* add CRC/exact-size checks: those
+  need the device layout, so they live in the daemon preflight; the store
+  stays dependency-free and existing valid v1 backups keep loading.
+- `daemon/ops.go`: new `sectorDevice` interface seam (`ProfileInfo`,
+  `Profiles`, `WriteSectorRaw`, `SetProfileEnabled`) — same pattern as the
+  existing `verifyDevice` seam — so the pipeline runs hermetically against a
+  fake device. `preflightRestore` validates the whole document before the
+  first flash write: layout metadata required (never optional), slot/sector
+  ranges against the device's own `Count`, unique slot/sector mappings,
+  exact payload size vs `SectorSize`, original CRC. `restoreSectors` runs
+  the whole pipeline in the single `withDevice` session: metadata →
+  preflight → CRC-checked recovery snapshot via `Profiles()` (only written
+  once the document is known good, so a refused restore touches nothing) →
+  data-sector writes → enabled flags via `SetProfileEnabled` *only where
+  they differ* (flash wear; the control sector is not a data sector) →
+  cache refresh, same session.
+- Error split: a preflight refusal reports "restore refused: … — zero
+  writes performed" with no recovery path (nothing changed); a mid-write or
+  enable failure embeds the sector, the count of sectors written so far,
+  the underlying error, and the recovery backup path; a config-save failure
+  after successful sector writes keeps its own wording plus the recovery
+  path. `restore()` maps `ErrNotConnected` to "restore needs the mouse"
+  (nothing modified).
+- `profiles.go`: `profileExportVersion = 1` constant; `ImportProfile` now
+  gates on the export version (missing → refuse; ≠1 → refuse naming the
+  version) *before any device use*, and inside the write session checks
+  readable layout metadata, exact size vs the device's `SectorSize`, and
+  the original CRC before `WriteSectorRaw`. The old `len < 4` floor is
+  dropped (the exact check subsumes it online). Export still writes v1 —
+  valid existing v1 backups/exports are unaffected.
+
+**Test result.** `internal/daemon/restore_test.go` (hermetic; fake
+`sectorDevice`, test-local CRC-16 fixtures, temp config dir): a corrupt
+sector *late* in the document means zero writes, no recovery file, and an
+error naming the CRC and "zero writes performed"; a wrong-size payload is
+rejected naming both sizes; duplicate mappings are rejected; unreadable
+layout metadata refuses with zero writes; a mid-write failure reports the
+sector, the earlier-sector count, the injected error and the recovery path,
+and that backup exists and loads with the pre-restore snapshot; an enable
+failure reports the differing slot and recovery path after all data sectors
+were written; a fully valid v1 restore succeeds with the exact call order
+(info → snapshot → writes 1,2,3 → enable only slots 2,3 → refresh, all
+against the one device instance); config-only restore works offline with a
+config recovery snapshot; the import version gate refuses v2 and
+unversioned documents while a valid v1 passes the gate. `store_test.go`
+adds duplicate-slot/duplicate-sector rejection plus a unique-mappings-accepted
+compatibility case. Full `go build ./...`, `go vet ./...`, `go test ./...`
+and `go test -race ./...` green.
+
+**Remaining limitation.** No physical-device claims: the pipeline was
+exercised only against the fake device. The enabled-flag restore is new
+behavior (the old code never restored flags); it is covered hermetically
+and on hardware by the existing restore path's read-back verification, but
+a physical flash-cycle check belongs to the hardware checklist, not this
+pass. Uncertain wire encodings (Rapid Trigger Off replacement, M6) stay
+pending on evidence — not guessed here.
+
+---
+
 ## Rollback
 
 The live installation is untouched and remains the source of truth:

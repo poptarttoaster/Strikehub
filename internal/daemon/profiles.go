@@ -178,6 +178,12 @@ func (d *Daemon) DuplicateProfile(src, dst int) error {
 	return nil
 }
 
+// profileExportVersion is the format version stamped into exported profile
+// documents. ImportProfile accepts exactly this version: a document from any
+// other format describes sector bytes this build cannot vouch for (review
+// H2 — the old import ignored the version entirely).
+const profileExportVersion = 1
+
 // ExportProfile renders one onboard profile as a portable JSON document
 // (base64 sector + metadata). The GUI saves it to a user-chosen file.
 func (d *Daemon) ExportProfile(slot int) (any, error) {
@@ -205,10 +211,10 @@ func (d *Daemon) ExportProfile(slot int) (any, error) {
 	}
 	d.mu.Unlock()
 	return map[string]any{
-		"kind":     "strikehub-profile",
-		"version":  1,
-		"profile":  view,
-		"raw":      base64.StdEncoding.EncodeToString(raw),
+		"kind":    "strikehub-profile",
+		"version": profileExportVersion,
+		"profile": view,
+		"raw":     base64.StdEncoding.EncodeToString(raw),
 	}, nil
 }
 
@@ -218,13 +224,21 @@ func (d *Daemon) ImportProfile(doc map[string]any, target int) error {
 	if kind != "strikehub-profile" {
 		return errors.New("not a StrikeHub profile export")
 	}
+	// Version gate (review H2): the export stamps its format version, and
+	// the import used to ignore it. A missing or unknown version means the
+	// sector layout cannot be vouched for, so refuse before anything is
+	// written. Valid v1 documents pass.
+	ver, ok := doc["version"].(float64)
+	if !ok {
+		return errors.New("profile export has no version field — refusing to import an unversioned document")
+	}
+	if ver != profileExportVersion {
+		return fmt.Errorf("unsupported profile export version %v (this build writes v%d)", ver, profileExportVersion)
+	}
 	rawB64, _ := doc["raw"].(string)
 	raw, err := base64.StdEncoding.DecodeString(rawB64)
 	if err != nil {
 		return fmt.Errorf("bad sector data: %w", err)
-	}
-	if len(raw) < 4 {
-		return errors.New("sector data too small")
 	}
 	if err := d.validateSlot(target); err != nil {
 		return err
@@ -239,8 +253,29 @@ func (d *Daemon) ImportProfile(doc map[string]any, target int) error {
 	if err != nil {
 		return err
 	}
-	// Write + enable + cache refresh in one device session.
+	// Write + enable + cache refresh in one device session. The payload gets
+	// the same preflight discipline as a backup restore (review H2): readable
+	// layout metadata, exact size against the device's SectorSize and the
+	// original CRC verified before the first flash write — writeSector
+	// recomputes the checksum over whatever bytes it is handed, so without
+	// this check a corrupt payload would be "repaired" into flash.
 	if err := d.withDevice(func(dev *hidpp.Device) error {
+		info, err := dev.ProfileInfo()
+		if err != nil {
+			return fmt.Errorf("unreadable onboard layout metadata: %w", err)
+		}
+		if info.SectorSize < 64 {
+			return fmt.Errorf("implausible sector size %d in layout metadata", info.SectorSize)
+		}
+		if sector < 1 || sector > info.Count {
+			return fmt.Errorf("slot %d maps to sector %d, outside the device's %d onboard sectors", target, sector, info.Count)
+		}
+		if len(raw) != info.SectorSize {
+			return fmt.Errorf("sector data is %d bytes, device sector size is %d", len(raw), info.SectorSize)
+		}
+		if err := hidpp.VerifySectorCRC(raw); err != nil {
+			return err
+		}
 		if err := dev.WriteSectorRaw(sector, raw); err != nil {
 			return err
 		}

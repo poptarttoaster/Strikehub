@@ -334,3 +334,37 @@ func TestListBackups(t *testing.T) {
 		}
 	}
 }
+
+// TestValidateRejectsDuplicateMappings pins review H2: two entries claiming
+// the same slot or the same sector describe an inconsistent document — the
+// device cannot hold both and a restore would write one over the other.
+func TestValidateRejectsDuplicateMappings(t *testing.T) {
+	sector := func(slot, num int) ProfileSector {
+		return ProfileSector{Slot: slot, Sector: num, Enabled: true, Name: "x",
+			RawB64: base64.StdEncoding.EncodeToString(make([]byte, 16))}
+	}
+	bf := func(profiles ...ProfileSector) *BackupFile {
+		return &BackupFile{Kind: "strikehub-backup", Version: 1,
+			Config: Config{Mode: ModeOnboard}, Profiles: profiles}
+	}
+
+	t.Run("duplicate slot", func(t *testing.T) {
+		err := bf(sector(1, 1), sector(1, 2)).Validate()
+		if err == nil || !strings.Contains(err.Error(), "duplicate slot 1") {
+			t.Errorf("duplicate slot must be rejected, got: %v", err)
+		}
+	})
+	t.Run("duplicate sector", func(t *testing.T) {
+		err := bf(sector(1, 1), sector(2, 1)).Validate()
+		if err == nil || !strings.Contains(err.Error(), "duplicate sector 1") {
+			t.Errorf("duplicate sector must be rejected, got: %v", err)
+		}
+	})
+	t.Run("unique mappings accepted", func(t *testing.T) {
+		// Valid v1 documents with distinct slot/sector pairs still pass —
+		// compatibility is preserved (review H2).
+		if err := bf(sector(1, 1), sector(2, 2), sector(3, 3), sector(4, 4)).Validate(); err != nil {
+			t.Errorf("unique mappings must be accepted, got: %v", err)
+		}
+	})
+}

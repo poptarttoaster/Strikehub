@@ -285,8 +285,10 @@ const maxSectorBytes = 64 * 1024
 
 // Validate checks the structural integrity of a backup: kind, version, mode
 // and every embedded profile sector (slot/sector range, decodable base64,
-// plausible length). It runs before anything is applied so a corrupt backup
-// can never leave the config half-restored.
+// plausible length, unique slot/sector mapping). It runs before anything is
+// applied so a corrupt backup can never leave the config half-restored. The
+// device-dependent checks (exact size vs SectorSize, original CRC) run in the
+// daemon's restore preflight, which knows the device layout.
 func (bf *BackupFile) Validate() error {
 	if bf.Kind != "strikehub-backup" {
 		return fmt.Errorf("not a StrikeHub backup (kind %q)", bf.Kind)
@@ -297,6 +299,8 @@ func (bf *BackupFile) Validate() error {
 	if bf.Config.Mode != ModeOnboard && bf.Config.Mode != ModeSoftware {
 		return fmt.Errorf("backup config has invalid mode %d", bf.Config.Mode)
 	}
+	seenSlot := make(map[int]int, len(bf.Profiles))
+	seenSector := make(map[int]int, len(bf.Profiles))
 	for i, ps := range bf.Profiles {
 		if ps.Slot < 1 || ps.Slot > onboardSlotMax {
 			return fmt.Errorf("profiles[%d]: slot %d out of range 1..%d", i, ps.Slot, onboardSlotMax)
@@ -304,6 +308,17 @@ func (bf *BackupFile) Validate() error {
 		if ps.Sector < 1 || ps.Sector > onboardSlotMax {
 			return fmt.Errorf("profiles[%d] (slot %d): sector %d out of range 1..%d", i, ps.Slot, ps.Sector, onboardSlotMax)
 		}
+		// Two entries claiming the same slot or sector describe an
+		// inconsistent document: the device cannot hold both, and a restore
+		// would silently write one over the other (review H2).
+		if first, dup := seenSlot[ps.Slot]; dup {
+			return fmt.Errorf("profiles[%d] and profiles[%d]: duplicate slot %d — slot/sector mapping must be unique", first, i, ps.Slot)
+		}
+		seenSlot[ps.Slot] = i
+		if first, dup := seenSector[ps.Sector]; dup {
+			return fmt.Errorf("profiles[%d] and profiles[%d]: duplicate sector %d — slot/sector mapping must be unique", first, i, ps.Sector)
+		}
+		seenSector[ps.Sector] = i
 		if ps.RawB64 == "" {
 			return fmt.Errorf("profiles[%d] (slot %d): empty sector payload", i, ps.Slot)
 		}

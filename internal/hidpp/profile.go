@@ -254,6 +254,24 @@ func (d *Device) readSectorChecked(idx byte, sector, size int) ([]byte, error) {
 	return nil, err
 }
 
+// VerifySectorCRC checks that a sector payload's trailing CRC-16 matches the
+// payload itself — i.e. the bytes were not corrupted after the sector was
+// read or exported. Restore and import verify a payload's original CRC
+// before writing: writeSector recomputes the checksum over whatever bytes it
+// is handed, so without this check a corrupt payload would be "repaired" into
+// a valid CRC and baked into flash.
+func VerifySectorCRC(raw []byte) error {
+	if len(raw) < 4 {
+		return fmt.Errorf("sector payload too small for a CRC (%d bytes)", len(raw))
+	}
+	n := len(raw)
+	stored := uint16(raw[n-2])<<8 | uint16(raw[n-1])
+	if got := crc16(raw[:n-2]); got != stored {
+		return fmt.Errorf("sector CRC mismatch (payload corrupted: stored %04X, computed %04X)", stored, got)
+	}
+	return nil
+}
+
 func allEq(b []byte, v byte) bool {
 	for _, x := range b {
 		if x != v {
