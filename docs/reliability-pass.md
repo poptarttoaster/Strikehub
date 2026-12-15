@@ -121,11 +121,13 @@ shows "Settings not confirmed on device: …" instead of implying success.
 
 **Tests.** `internal/store/store_test.go` (8000 survives round-trip; invalid
 rate → 1000), `internal/daemon/pending_test.go` (`rateInList` wireless vs
-wired ceilings, `deferredError` typing), banner wiring compiled and race-
+wired ceilings, `deferredError` typing, `TestDeferredScheduleArming` for the
+slow arming schedule: pending + reason set, re-check `deferredRetry` away,
+`pendingDue` flips only once elapsed), banner wiring compiled and race-
 tested with the UI suite.
 
-**Limitation.** The actual wireless↔wired switch behavior needs the physical
-mouse (checklist below).
+**Limitation.** None remaining: the wireless↔wired switch behavior was
+verified on the physical mouse (checklist item 4, 2026-12-15).
 
 ### 6. Rapid trigger Off encoding — HARDWARE-TESTED: level-0 "off" REJECTED by the device; warn/retry behavior correct
 
@@ -462,7 +464,24 @@ Environment: Go 1.27.5, `GOFLAGS=-mod=mod GOPROXY=off GOSUMDB=off`,
 4. **Wired/wireless polling (finding 5):** with the mouse wired at a 1000 Hz
    ceiling and 8000 Hz desired, the banner shows the deferred/pending state
    and the preference is not lost; switching to LIGHTSPEED wireless applies
-   8000 Hz. — pending.
+   8000 Hz.
+   — **VERIFIED 2026-12-15 (physical cable swap):** with the mouse wireless,
+   `SetRate 8000` applied cleanly (live 8000, no pending). Unplugging the
+   LIGHTSPEED dongle and plugging the USB-C cable reconnected wired at the
+   1000 Hz ceiling; the connect path deferred the rate ("settings deferred
+   (report rate 8000 Hz deferred: current connection supports up to 1000 Hz
+   (8000 Hz needs LIGHTSPEED wireless)) — re-checking in 5m0s"), the GUI
+   banner showed "⚠ Settings not confirmed on device: …" (screenshot) with
+   the dashboard noting the wired cap, and both snapshot and config kept
+   rateHz 8000 — the preference was not lost. The slow 5-minute re-check
+   fired on schedule (armed 05:59:18, logged 06:04:20): re-apply, still
+   deferred, re-armed ("settings still deferred … — next check in 5m0s")
+   without consuming the attempt ceiling. Unplugging the cable and
+   re-plugging the dongle reconnected wireless (06:04:51, mode Onboard
+   reset); the connect path re-applied 8000 Hz cleanly (silent apply,
+   pending cleared, banner back to "● Connected", live 8000, wireless
+   support list restored). Hermetic coverage added for the arming schedule
+   (`TestDeferredScheduleArming`); gofmt/vet/test/race green.
 5. **Reset detection (finding 4):** unplug/replug the mouse (USB
    re-enumeration → Onboard mode); the daemon re-applies the policy within
    ~6 s (check the daemon log for "firmware reset detected").
