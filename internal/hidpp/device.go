@@ -16,8 +16,11 @@ import (
 const logitechVendor = "046D"
 
 // Discover scans /dev/hidraw* for Logitech nodes that answer an HID++ 2.0 ping,
-// returning an open Device for each. Nodes that need root we silently skip and
-// surface via PermissionDenied so the UI can prompt for the udev fix.
+// returning an open Device for every index that answers (review M4: every
+// candidate on a node is evaluated before selection — an early responder must
+// not hide a supported device at a later index; the daemon's identity gate
+// picks among them). Nodes that need root we silently skip and surface via
+// PermissionDenied so the UI can prompt for the udev fix.
 func Discover() (devices []*Device, permDenied bool, err error) {
 	nodes, err := filepath.Glob("/dev/hidraw*")
 	if err != nil {
@@ -43,30 +46,47 @@ func Discover() (devices []*Device, permDenied bool, err error) {
 		}
 		f.Close()
 
-		// Try the directly-attached index first, then receiver slots. Use a
-		// short timeout for the probe pings so a non-responding index (e.g.
-		// 0xFF on a dj child node) doesn't stall discovery for the full 4s.
-		for _, idx := range []byte{0x01, 0xFF, 0x02, 0x03, 0x04, 0x05, 0x06} {
-			d, oerr := Open(node, idx)
-			if oerr != nil {
-				if os.IsPermission(oerr) {
-					permDenied = true
-				}
-				break
-			}
-			d.Timeout = 350 * time.Millisecond
-			if _, perr := d.Ping(); perr != nil {
-				d.Close()
-				continue
-			}
-			d.Timeout = 4 * time.Second // normal operations
-			d.Name = hidName
-			d.VendorID, d.ProductID = vid, pid
-			devices = append(devices, d)
-			break // one working index per node is enough
+		nodeDevs, nodePerm := probeNode(node, vid, pid, hidName, Open)
+		if nodePerm {
+			permDenied = true
 		}
+		devices = append(devices, nodeDevs...)
 	}
 	return devices, permDenied, nil
+}
+
+// ProbeIndexOrder is the order in which discovery probes HID++ device indices
+// on each node: the directly-attached index first, then the wildcard, then
+// receiver slots. findMouse reuses it as the selection preference among
+// multiple responding endpoints of one node (review M4).
+var ProbeIndexOrder = []byte{0x01, 0xFF, 0x02, 0x03, 0x04, 0x05, 0x06}
+
+// probeNode opens the node at every candidate index and returns one Device per
+// index that answers the ping, tagged with the sysfs identity. Handles that do
+// not answer are closed before returning (review M4: no leaked descriptors, no
+// hidden candidates). openFn is the seam tests substitute for Open. Use a short
+// probe timeout so a non-responding index (e.g. 0xFF on a dj child node)
+// doesn't stall discovery for the full 4s.
+func probeNode(node string, vid, pid uint16, name string, openFn func(path string, index byte) (*Device, error)) (devs []*Device, permDenied bool) {
+	for _, idx := range ProbeIndexOrder {
+		d, oerr := openFn(node, idx)
+		if oerr != nil {
+			if os.IsPermission(oerr) {
+				permDenied = true
+			}
+			break
+		}
+		d.Timeout = 350 * time.Millisecond
+		if _, perr := d.Ping(); perr != nil {
+			d.Close()
+			continue
+		}
+		d.Timeout = 4 * time.Second // normal operations
+		d.Name = name
+		d.VendorID, d.ProductID = vid, pid
+		devs = append(devs, d)
+	}
+	return devs, permDenied
 }
 
 // sysfsInfo reads HID_ID and HID_NAME for a hidraw node from sysfs.

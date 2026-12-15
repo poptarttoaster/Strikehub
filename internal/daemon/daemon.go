@@ -370,11 +370,12 @@ func (d *Daemon) monitorLoop() {
 			if !due {
 				continue
 			}
-			d.mu.Lock()
-			d.connecting = true
-			d.lastAttempt = time.Now()
-			d.mu.Unlock()
-			go d.connectAsync()
+			// Review M4: the gate is check-and-set in one critical
+			// section (beginConnect), so the scheduled retry here and a
+			// forced rescan can never both start discovery.
+			if d.beginConnect() {
+				go d.connectAsync()
+			}
 			continue
 		}
 		if tick%3 == 0 { // ~6s health check
@@ -388,6 +389,28 @@ func (d *Daemon) monitorLoop() {
 			d.retryPending()
 		}
 	}
+}
+
+// beginConnect atomically checks and sets the connect gate (review M4):
+// monitorLoop's scheduled retry and a forced rescan share the gate, and
+// exactly one of them can win the right to start discovery — the old
+// split check-then-set let both launch a connectAsync against the same
+// offline state. The caller must launch connectAsync only when this
+// returns true. The due check applies the same backoff curve the caller
+// pre-read, so a tick that is not yet due starts nothing; a caller that
+// reset lastAttempt (rescan) wins immediately.
+func (d *Daemon) beginConnect() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.connected || d.connecting {
+		return false
+	}
+	if time.Since(d.lastAttempt) < backoffFor(d.attempts) {
+		return false
+	}
+	d.connecting = true
+	d.lastAttempt = time.Now()
+	return true
 }
 
 // pollLoop refreshes battery and live values while connected (the mouse can
@@ -508,14 +531,45 @@ func (d *Daemon) connectAsync() {
 		return
 	}
 
+	// Review M4: Shutdown can land while discovery is in flight. Check
+	// before any device IO and again under devMu before publishing: a
+	// discovered device must never be touched or published after shutdown
+	// owns the slot. Shutdown closes stop before it takes devMu, so a
+	// publish that happened while stop was still open is guaranteed to be
+	// closed by Shutdown afterwards — no handle can survive, and nothing
+	// can be left "connected" behind the daemon's back.
+	select {
+	case <-d.stop:
+		dev.Close()
+		return
+	default:
+	}
+
 	st, warns := d.readState(dev)
 
 	d.devMu.Lock()
+	select {
+	case <-d.stop:
+		d.devMu.Unlock()
+		dev.Close()
+		return
+	default:
+	}
 	old := d.dev
 	d.dev = dev
 	d.devMu.Unlock()
 	if old != nil {
 		old.Close()
+	}
+
+	// Last gate before the cached-state publish: if shutdown landed during
+	// the read or the swap, the device above is already owned (and will be
+	// closed) by Shutdown — publishing connected-state now would only
+	// confuse a daemon that is on its way out.
+	select {
+	case <-d.stop:
+		return
+	default:
 	}
 
 	d.mu.Lock()
@@ -603,7 +657,7 @@ func describeDevs(devs []*hidpp.Device) string {
 		if name == "" {
 			name = "?"
 		}
-		parts = append(parts, fmt.Sprintf("%04x:%04x %q", dev.VendorID, dev.ProductID, name))
+		parts = append(parts, fmt.Sprintf("%04x:%04x @0x%02X %q", dev.VendorID, dev.ProductID, dev.Index, name))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -615,8 +669,11 @@ func describeDevs(devs []*hidpp.Device) string {
 // suggest, so an unrelated device can never win the comparison and receive
 // policy writes. Every handle that is not returned is closed before
 // returning (review M4): a rejected or ambiguous discovery must not leak
-// file descriptors. Ambiguity fails closed — with more than one verified
-// candidate the daemon refuses to guess which device to configure.
+// file descriptors. Several indices answering on one node are one device,
+// not a tie (review M4): the preferred endpoint wins and the duplicates
+// are closed. Ambiguity fails closed — with more than one verified
+// candidate on distinct nodes the daemon refuses to guess which device to
+// configure.
 func (d *Daemon) findMouse() (*hidpp.Device, error) {
 	devs, permDenied, err := d.discover()
 	if err != nil {
@@ -634,6 +691,28 @@ func (d *Daemon) findMouse() (*hidpp.Device, error) {
 		if identitySupported(dev.VendorID, dev.ProductID) {
 			eligible = append(eligible, dev)
 		}
+	}
+
+	// Review M4: one node can answer at several indices — wildcard firmware
+	// replies to both the device index and 0xFF — and those answers are the
+	// same physical device, not ambiguity. Discovery returns them in
+	// ProbeIndexOrder, so the first per node is the preferred endpoint; the
+	// rest are duplicates and closeAll releases them below. Devices with no
+	// known node path (test lineups) are never deduped, so H1's tie rule
+	// for genuinely distinct devices still fails closed.
+	if len(eligible) > 1 {
+		kept := eligible[:0]
+		seen := make(map[string]bool, len(eligible))
+		for _, dev := range eligible {
+			if dev.Path != "" {
+				if seen[dev.Path] {
+					continue
+				}
+				seen[dev.Path] = true
+			}
+			kept = append(kept, dev)
+		}
+		eligible = kept
 	}
 
 	// closeAll releases every opened handle except keep (nil closes all).

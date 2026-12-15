@@ -1062,6 +1062,98 @@ this pass (live daemon untouched, per the pass constraints).
 
 ---
 
+### M4. Discovery leaves handles open and stops at the first receiver slot — FIXED
+
+**Status: confirmed at `c385d23`, still applies at `aa36c73`; the
+handle-closure half was already mitigated by H1.** The reviewed shape
+still holds: `Discover` broke out of the index loop at the first index
+that answered `Ping`, so an earlier responder could hide a supported
+mouse at a later index on the same node; `monitorLoop` checked and set
+`connecting` in two separate critical sections, so a scheduled retry
+and a forced `rescan` could both launch `connectAsync` against the
+same offline state; and `connectAsync` could publish a discovered
+device after `Shutdown` had closed the current handle. H1's `findMouse`
+had already added `closeAll` — every handle not returned is closed, so
+a rejected or ambiguous discovery leaked no fds — but that only covered
+the one-handle-per-node world the break-on-first scan produced.
+
+**Implemented fix.** Per the acceptance criteria:
+
+- **Evaluate every candidate before selecting one.** `Discover` now
+  delegates each Logitech node to a `probeNode` seam that opens and
+  pings every index in `ProbeIndexOrder` (`0x01` direct, `0xFF`
+  wildcard, then receiver slots `0x02`–`0x06`) — no early break. One
+  `Device` is returned per answering index, tagged with the sysfs
+  identity (H1), with the normal-operations 4 s timeout restored; a
+  non-answering index is closed and the scan continues. A
+  permission-denied open breaks the index loop and still reports
+  `permDenied` (the daemon's udev hint). The probe timeout stays at
+  350 ms so a dead index does not stall the scan.
+- **Close every discarded handle.** `probeNode` closes non-responders
+  itself. In `findMouse`, several indices answering on one node are one
+  physical device (wildcard firmware replies to both the device index
+  and `0xFF`), not ambiguity: duplicates are dropped by `Device.Path`
+  after the eligibility filter — the first per node in
+  `ProbeIndexOrder` wins — and the existing `closeAll` releases them.
+  Devices with no known node path (test lineups) are never deduped, so
+  H1's fail-closed rule for genuinely distinct devices is preserved.
+- **Atomic discovery scheduling.** New `beginConnect` performs the
+  gate check-and-set in one critical section, and `monitorLoop`'s
+  scheduled retry routes through it. `rescan` was audited and already
+  performs an atomic check-and-set in a single `mu` section (it resets
+  the backoff and launches only if it won the gate), so no change was
+  needed there. Exactly one racer can start discovery; a tick that is
+  not yet due starts nothing.
+- **No publication after shutdown.** `connectAsync` now checks `stop`
+  at three points: after discovery and before any device IO (close the
+  handle, return); under `devMu` before the publish (close, return);
+  and before the cached-state publish (return). `Shutdown` closes
+  `stop` before it takes `devMu`, so a device published while `stop`
+  was still open is guaranteed to be closed by `Shutdown` afterwards —
+  every interleaving is leak-free: the handle is owned by whichever
+  side reaches it last, and both sides close.
+- Diagnostics: `describeDevs` now annotates each candidate with its
+  probe index (`@0x%02X`), so ambiguity errors say which endpoint
+  answered where.
+
+**Test result.** Hermetic, no hardware and no device nodes:
+`internal/hidpp/device_test.go` drives `probeNode` through the `openFn`
+seam over socket-pair fakes (responders answer the discovery ping; dead
+indices reply with a well-formed HID++ 2.0 error so the scan fails
+fast): all seven indices are opened, responders come back in
+`ProbeIndexOrder` with sysfs identity and the restored 4 s timeout,
+non-responding handles are closed — observed through the peer socket,
+because descriptor numbers are reused by the kernel and an fd-number
+check would be meaningless — and returned handles stay open. 3× green.
+`internal/daemon/discover_test.go` (4 tests): same-node duplicate
+(`0x01` + `0xFF` on one node) keeps the preferred `0x01` endpoint,
+closes the duplicate, and is not ambiguous; distinct-node ambiguity
+still fails closed with both handles closed; **shutdown during
+discovery** publishes nothing, closes the handle, and leaves the
+device untouched (verified with `MSG_PEEK|MSG_DONTWAIT` on the test
+side of the pair — any pending data means the daemon wrote to it after
+shutdown); **`beginConnect`** admits exactly one of 64 racers, and the
+gate stays shut while an attempt is in flight or the backoff window
+has not passed. Negative check: with the three `stop` guards removed,
+the shutdown test fails on all three assertions (published, leaked,
+touched) — the tests pin the fix, not just the happy path. Full
+`go build ./...`, `go vet ./...`, `go test ./...` and
+`go test -race ./...` green; both native builds compile to
+`/tmp/opencode/m4-check/` — not installed, not run against the live
+setup. `gofmt` clean on every touched file.
+
+**Remaining limitation.** No physical-device claims: the
+evaluate-all-indices scan is exercised against fake devices only, and
+on real hardware a node whose single working index is not first pays
+up to the 350 ms probe timeout per dead index, lengthening a single
+discovery attempt (attempt frequency stays gated by the existing
+backoff curve). Wildcard-index duplicates on real firmware were not
+observed in this pass — the dedupe is defensive. The user's deliberate
+1 kHz polling setting is untouched: no code path or test in this
+change reads, logs or writes it.
+
+---
+
 ## Rollback
 
 The live installation is untouched and remains the source of truth:
