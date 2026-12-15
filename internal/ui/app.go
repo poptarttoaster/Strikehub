@@ -341,7 +341,10 @@ func Run() error {
 	// Tell the daemon our pid so its tray "Open" can signal this process
 	// instead of spawning a duplicate window. Bounded retries cover a daemon
 	// that is still starting; if it never shows up we surface the window
-	// anyway so a manually-started GUI is not stranded without a tray.
+	// anyway so a manually-started GUI is not stranded without a tray. The
+	// registration is then refreshed periodically: a restarted daemon
+	// forgets our pid, and a lost registration would make its tray "Open"
+	// spawn a second GUI instead of showing this one.
 	go a.registerGUI()
 
 	// The daemon opens the window by signalling us; serve those for the whole
@@ -413,19 +416,38 @@ func (a *App) getXctl() *xctl {
 }
 
 // registerGUI tells the daemon this process's pid so its tray "Open" entry
-// can signal us instead of spawning a duplicate window. Note: if the daemon
-// itself restarts while this GUI keeps running, the daemon forgets the pid
-// and its next "Open" spawns a second window — a rare corner, accepted.
+// can signal us instead of spawning a duplicate window. Bounded fast retries
+// cover a daemon that is still starting; afterwards a slow periodic
+// re-registration keeps the daemon's record fresh across daemon restarts —
+// a restarted daemon forgets the pid, and without re-registration its next
+// "Open" would spawn a second window.
 func (a *App) registerGUI() {
+	registered := false
 	for i := 0; i < 10; i++ {
 		if err := a.client.Call("RegisterGUI", map[string]any{"pid": os.Getpid()}, nil); err == nil {
-			return
+			registered = true
+			break
 		}
 		time.Sleep(time.Second)
 	}
-	// No daemon after 10s: no tray icon will ever signal us, so show the
-	// window anyway rather than stranding the user with an invisible app.
-	a.showWindow()
+	if !registered {
+		// No daemon after 10s: no tray icon will ever signal us, so show the
+		// window anyway rather than stranding the user with an invisible app.
+		a.showWindow()
+	}
+	// Keep re-registering until the app quits. Failures are silent: the
+	// window is already usable, and the daemon picks our pid back up the
+	// moment it comes back.
+	t := time.NewTicker(30 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-a.done:
+			return
+		case <-t.C:
+			_ = a.client.Call("RegisterGUI", map[string]any{"pid": os.Getpid()}, nil)
+		}
+	}
 }
 
 func (a *App) onTabSelected(ti *container.TabItem) {

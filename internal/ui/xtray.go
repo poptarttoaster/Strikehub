@@ -6,12 +6,15 @@
 // entry, and the window manager's minimize (which sets _NET_WM_STATE_HIDDEN and
 // unmaps the window) is converted into "hidden without a taskbar entry".
 //
-// Fyne/GLFW exposes no minimize callback, so a private X connection polls the
-// window's _NET_WM_STATE and, when the WM iconifies it, adds SKIP_TASKBAR.
-// State changes must be delivered as EWMH _NET_WM_STATE ClientMessages: KWin
-// (Wayland) ignores a raw XChangeProperty on _NET_WM_STATE for taskbar
-// purposes. Reading still decodes libX11's format-32 Atom* (8-byte stride)
-// array per entry (wire format verified in probe6/interop.c).
+// Fyne/GLFW exposes no minimize callback, so a private X connection watches
+// the window's _NET_WM_STATE via PropertyNotify events and, when the WM
+// iconifies it, adds SKIP_TASKBAR. State changes must be delivered as EWMH
+// _NET_WM_STATE ClientMessages: KWin (Wayland) ignores a raw XChangeProperty
+// on _NET_WM_STATE for taskbar purposes. Reading still decodes libX11's
+// format-32 Atom* (8-byte stride) array per entry (wire format verified in
+// probe6/interop.c; the event path was verified with a two-connection probe:
+// select on XConnectionNumber wakes on a foreign property write, XPending
+// drains it, and the format-32 read-back sees the change).
 package ui
 
 /*
@@ -47,8 +50,11 @@ import "C"
 
 import (
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 // xctl owns a private X connection to the StrikeHub window plus the watcher
@@ -105,7 +111,13 @@ func startXctl(name string, onHidden func()) *xctl {
 		C.XCloseDisplay(dpy)
 		return nil
 	}
-	go x.watch()
+	// Watch property changes instead of polling: selecting PropertyChangeMask
+	// on the private connection makes every property write to the window wake
+	// the watcher at once. XSync applies the mask before the watcher starts,
+	// so no early change is missed.
+	C.XSelectInput(dpy, x.win, C.PropertyChangeMask)
+	C.XSync(dpy, 0)
+	go x.watch(int(C.XConnectionNumber(dpy)))
 	return x
 }
 
@@ -129,32 +141,88 @@ func (x *xctl) reveal() {
 	C.sh_send_state(x.dpy, x.win, x.stateAt, 0, x.hiddenAt)
 }
 
-// watch polls _NET_WM_STATE; when the WM iconifies the window (HIDDEN set) it
-// adds SKIP_TASKBAR via an EWMH ClientMessage — a plain iconified window keeps
-// its taskbar button, so the button only disappears once SKIP_TASKBAR is set —
-// then calls onHidden.
-func (x *xctl) watch() {
-	t := time.NewTicker(50 * time.Millisecond)
-	defer t.Stop()
+// watch reacts to minimize. It waits on the private connection's socket: a
+// PropertyNotify (any property write to the window) wakes it immediately,
+// while the bounded timeout re-checks the stop channel and re-reads the state
+// so a dropped event self-heals within one tick. Whenever _NET_WM_STATE shows
+// HIDDEN without SKIP_TASKBAR it adds SKIP_TASKBAR via an EWMH ClientMessage
+// — a plain iconified window keeps its taskbar button, so the button only
+// disappears once SKIP_TASKBAR is set — then calls onHidden.
+//
+// Draining must use XPending, not QLength: QLength only counts events Xlib
+// has already buffered and never reads the socket, so select would report the
+// fd readable forever. KWin also stamps foreign properties on new windows
+// (_KDE_NET_WM_USER_CREATION_TIME); those events are consumed and ignored —
+// the state read is what decides.
+func (x *xctl) watch(fd int) {
+	// One immediate read covers a window the WM iconified while the attach
+	// loop was still looking for it.
+	x.checkState()
+	// select's fd_set holds 1024 descriptors. The connection fd sits far
+	// below that in practice, but degrade to timer ticks rather than set an
+	// out-of-range bit if the process ever runs with a higher fd limit.
+	useSelect := fd >= 0 && fd < 1024
 	for {
+		if useSelect {
+			var rset unix.FdSet
+			rset.Zero()
+			rset.Set(fd)
+			tv := unix.Timeval{Sec: 0, Usec: 500000}
+			n, err := unix.Select(fd+1, &rset, nil, nil, &tv)
+			if err != nil {
+				if err == syscall.EINTR {
+					continue // a signal (e.g. the open-window SIGUSR1) hit
+				}
+				return // the connection went away (closed or server hiccup)
+			}
+			if n > 0 {
+				x.mu.Lock()
+				if x.closed {
+					x.mu.Unlock()
+					return
+				}
+				// Consume the queued events so the socket goes quiet again;
+				// checkState below decides what matters.
+				for C.XPending(x.dpy) > 0 {
+					var ev C.XEvent
+					C.XNextEvent(x.dpy, &ev)
+				}
+				x.mu.Unlock()
+			}
+		} else {
+			time.Sleep(500 * time.Millisecond)
+		}
 		select {
 		case <-x.stop:
 			return
-		case <-t.C:
+		default:
 		}
-		x.mu.Lock()
-		if x.closed {
-			x.mu.Unlock()
-			return
-		}
-		need := x.hasAtom(x.hiddenAt) && !x.hasAtom(x.skipAt)
-		if need {
-			C.sh_send_state(x.dpy, x.win, x.stateAt, 1, x.skipAt)
-		}
+		x.checkState()
+	}
+}
+
+// checkState reads _NET_WM_STATE once and re-asserts SKIP_TASKBAR (via the
+// EWMH ClientMessage KWin honors) when the window is iconified but still
+// shows a taskbar entry, then calls onHidden. onHidden runs outside the lock:
+// it marshals to the GL thread and must not deadlock against property calls.
+func (x *xctl) checkState() {
+	x.mu.Lock()
+	if x.closed {
 		x.mu.Unlock()
-		if need && x.onHidden != nil {
-			x.onHidden()
-		}
+		return
+	}
+	hidden, skip := false, false
+	for _, a := range x.atoms() {
+		hidden = hidden || a == x.hiddenAt
+		skip = skip || a == x.skipAt
+	}
+	need := hidden && !skip
+	if need {
+		C.sh_send_state(x.dpy, x.win, x.stateAt, 1, x.skipAt)
+	}
+	x.mu.Unlock()
+	if need && x.onHidden != nil {
+		x.onHidden()
 	}
 }
 
@@ -242,13 +310,4 @@ func (x *xctl) atoms() []C.Atom {
 	// libX11 returns format-32 data as an Atom* (8-byte stride); decode nitems.
 	slice := unsafe.Slice((*C.Atom)(unsafe.Pointer(data)), int(nitems))
 	return append([]C.Atom{}, slice...)
-}
-
-func (x *xctl) hasAtom(a C.Atom) bool {
-	for _, cur := range x.atoms() {
-		if cur == a {
-			return true
-		}
-	}
-	return false
 }

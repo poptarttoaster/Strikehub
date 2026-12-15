@@ -88,11 +88,18 @@ type Snapshot struct {
 	Live             *LiveView             `json:"live,omitempty"`
 	Analog           *AnalogView           `json:"analog,omitempty"`
 	Software         store.Software        `json:"software"`
-	LastError        string                `json:"lastError,omitempty"`
-	Warning          string                `json:"warning,omitempty"`
-	Autostart        bool                  `json:"autostart"`
-	Tray             bool                  `json:"tray"`
-	UptimeSec        int64                 `json:"uptimeSec"`
+	// Pending reports that the stored (desired) settings are not confirmed
+	// on the device yet — an apply failed, only partially succeeded, or the
+	// device is offline. PendingWhy explains what is outstanding; the
+	// monitor loop retries with bounded backoff until it clears.
+	Pending      bool   `json:"pending,omitempty"`
+	PendingWhy   string `json:"pendingWhy,omitempty"`
+	PendingAfter int    `json:"pendingAttempts,omitempty"` // consecutive failed confirmations
+	LastError    string `json:"lastError,omitempty"`
+	Warning      string `json:"warning,omitempty"`
+	Autostart    bool   `json:"autostart"`
+	Tray         bool   `json:"tray"`
+	UptimeSec    int64  `json:"uptimeSec"`
 }
 
 // Snapshot renders the current daemon state.
@@ -110,6 +117,9 @@ func (d *Daemon) Snapshot() Snapshot {
 		Locked:           lockView{Enabled: d.cfg.Locked, Slot: d.cfg.LockedSlot},
 		SoftwareProfiles: d.softwareProfileViews(), // caller holds mu
 		Software:         d.cfg.Software,
+		Pending:          d.pending,
+		PendingWhy:       d.pendingWhy,
+		PendingAfter:     d.pendingAttempts,
 		LastError:        d.lastErr,
 		Autostart:        d.cfg.Autostart,
 		Tray:             d.trayOK,
@@ -143,11 +153,18 @@ func (d *Daemon) Snapshot() Snapshot {
 	return s
 }
 
+// analogView maps a device read-back to the logical view used by the UI.
+//
+// Rapid-off round-trip: the writer side (applyAnalogSet) encodes "rapid
+// trigger off" as logical level 0, because this firmware has no confirmed
+// distinct encoding for off. The reader must therefore map level 0 back to
+// RapidOff=true — otherwise the checkbox never reflects the device state
+// (the old reader always reported false while the writer wrote 0).
 func analogView(a hidpp.AnalogConfig, ok bool) AnalogSetView {
 	if !ok {
 		return AnalogSetView{}
 	}
-	return AnalogSetView{Actuation: a.Actuation, Rapid: a.RapidTrigger, Haptics: a.Haptics}
+	return AnalogSetView{Actuation: a.Actuation, Rapid: a.RapidTrigger, RapidOff: a.RapidTrigger == 0, Haptics: a.Haptics}
 }
 
 // ---------------------------------------------------------------------------
@@ -284,20 +301,23 @@ func asWarnings(err error) (string, bool) {
 }
 
 // applyPolicy pushes the configured state to the device: mode first, then
-// software settings or default-profile activation.
+// software settings or default-profile activation. devMu is held across the
+// whole transaction (withDevice), so the device can never be closed or
+// swapped mid-apply — the old fetch-then-release pattern could close the
+// HID device underneath an in-flight transaction.
 func (d *Daemon) applyPolicy() error {
+	return d.withDevice(func(dev *hidpp.Device) error {
+		return d.applyPolicyDev(dev)
+	})
+}
+
+// applyPolicyDev is the apply body; the caller (applyPolicy) holds devMu.
+func (d *Daemon) applyPolicyDev(dev *hidpp.Device) error {
 	d.mu.Lock()
 	cfgMode, defSlot, sw := d.cfg.Mode, d.cfg.DefaultSlot, d.cfg.Software
 	locked, lockedSlot := d.cfg.Locked, d.cfg.LockedSlot
 	profiles := append([]hidpp.Profile(nil), d.profiles...)
 	d.mu.Unlock()
-
-	d.devMu.Lock()
-	defer d.devMu.Unlock()
-	dev := d.dev
-	if dev == nil {
-		return ErrNotConnected
-	}
 
 	if cur, err := dev.OnboardMode(); err == nil && int(cur) != cfgMode {
 		if err := dev.SetOnboardMode(byte(cfgMode)); err != nil {
@@ -327,35 +347,179 @@ func (d *Daemon) applyPolicy() error {
 			}
 		}
 		if sector != 0 {
-			d.mu.Lock()
-			cur := d.activeSector
-			d.mu.Unlock()
-			if sector != cur {
+			// Compare against the device's actual sector, not the cache: a
+			// stale cache must not suppress a needed activation (and would
+			// make verification retry forever against the same no-op).
+			if cur, err := dev.CurrentProfileSector(); err == nil && cur != sector {
 				if err := dev.SetCurrentProfileSector(sector); err != nil {
 					return fmt.Errorf("activate profile slot %d: %w", target, err)
 				}
-				d.mu.Lock()
-				d.activeSector = sector
-				for _, p := range profiles {
-					if p.Sector == sector {
-						d.activeSlot = p.Index
-					}
-				}
-				d.mu.Unlock()
 			}
+			d.mu.Lock()
+			d.activeSector = sector
+			for _, p := range profiles {
+				if p.Sector == sector {
+					d.activeSlot = p.Index
+				}
+			}
+			d.mu.Unlock()
 		}
 	}
 	return nil
 }
 
+// applyPolicyTracked runs applyPolicy and maintains the pending
+// bookkeeping: a fully applied, verified policy clears pending; a warning,
+// a verification mismatch, or a hard error marks the desired state as not
+// yet confirmed so the monitor loop retries with bounded backoff. Returns
+// the warning text (for display) and the hard error (nil when the apply
+// "succeeded with complaints" or was deferred).
+func (d *Daemon) applyPolicyTracked() (string, error) {
+	err := d.applyPolicy()
+	if err != nil {
+		if errors.Is(err, ErrNotConnected) {
+			// Nothing to confirm while offline; connectAsync re-applies on
+			// the next connection. Do not consume retry attempts.
+			return "", err
+		}
+		var de *deferredError
+		if errors.As(err, &de) {
+			// Condition outside the daemon's control (e.g. rate above the
+			// wired ceiling): slow re-check, no attempt-ceiling burnout.
+			d.notePendingDeferred(de.Error())
+			return de.Error(), nil
+		}
+		if w := asWarning(err); w != "" {
+			d.notePending(w)
+			return w, nil
+		}
+		d.notePending(err.Error())
+		return "", err
+	}
+	// Clean apply: read the device back before calling it confirmed.
+	if problems := d.verifyApplied(); len(problems) > 0 {
+		why := strings.Join(problems, "; ")
+		d.notePending(why)
+		return why, nil
+	}
+	d.clearPending()
+	return "", nil
+}
+
+// verifyDevice is the read-only slice of the device the verification step
+// needs. *hidpp.Device satisfies it; tests substitute a fake so the
+// compare logic is exercisable without hardware.
+type verifyDevice interface {
+	OnboardMode() (byte, error)
+	CurrentDPI() (int, error)
+	ReportRate() (int, []int, error)
+	AnalogConfig(button int) (hidpp.AnalogConfig, error)
+	CurrentProfileSector() (int, error)
+}
+
+// verifyApplied reads the device state back after an apply and compares it
+// with the desired configuration. It returns a list of mismatches; an empty
+// list means confirmed (or not verifiable — e.g. offline, or a getter that
+// failed, which is never treated as a mismatch).
+func (d *Daemon) verifyApplied() []string {
+	d.mu.Lock()
+	mode := d.cfg.Mode
+	sw := d.cfg.Software
+	defSlot, locked, lockedSlot := d.cfg.DefaultSlot, d.cfg.Locked, d.cfg.LockedSlot
+	profiles := append([]hidpp.Profile(nil), d.profiles...)
+	d.mu.Unlock()
+
+	var problems []string
+	_ = d.withDevice(func(dev *hidpp.Device) error {
+		problems = verifyAppliedOn(dev, mode, sw, defSlot, locked, lockedSlot, profiles)
+		return nil
+	})
+	return problems
+}
+
+// verifyAppliedOn is the pure comparison; split out so it can be tested
+// against a fake device without touching real hardware.
+func verifyAppliedOn(dev verifyDevice, mode int, sw store.Software, defSlot int, locked bool, lockedSlot int, profiles []hidpp.Profile) []string {
+	var problems []string
+
+	if cur, err := dev.OnboardMode(); err == nil && int(cur) != mode {
+		problems = append(problems, fmt.Sprintf("device is in %s mode, wanted %s", hidpp.OnboardModeName(cur), modeName(mode)))
+	}
+
+	if mode == store.ModeSoftware {
+		if dpi, err := dev.CurrentDPI(); err == nil && dpi != sw.DPIX {
+			problems = append(problems, fmt.Sprintf("DPI is %d, wanted %d", dpi, sw.DPIX))
+		}
+		if rate, _, err := dev.ReportRate(); err == nil && rate != sw.RateHz {
+			problems = append(problems, fmt.Sprintf("report rate is %d Hz, wanted %d Hz", rate, sw.RateHz))
+		}
+		for b, s := range [2]store.AnalogSet{sw.AnalogL, sw.AnalogR} {
+			a, err := dev.AnalogConfig(b)
+			if err != nil {
+				continue // unreadable → not verifiable, not a mismatch
+			}
+			if a.Actuation != s.Actuation {
+				problems = append(problems, fmt.Sprintf("button %d actuation is %d, wanted %d", b, a.Actuation, s.Actuation))
+			}
+			switch {
+			case s.RapidOff && a.RapidTrigger != 0:
+				problems = append(problems, fmt.Sprintf("button %d rapid-off not confirmed (device reports level %d)", b, a.RapidTrigger))
+			case !s.RapidOff && a.RapidTrigger != s.Rapid:
+				problems = append(problems, fmt.Sprintf("button %d rapid trigger is %d, wanted %d", b, a.RapidTrigger, s.Rapid))
+			}
+			if a.Haptics != s.Haptics {
+				problems = append(problems, fmt.Sprintf("button %d haptics is %d, wanted %d", b, a.Haptics, s.Haptics))
+			}
+		}
+		return problems
+	}
+
+	// Onboard mode: the pinned/default slot must be the active sector.
+	target := defSlot
+	if locked && lockedSlot >= 1 {
+		target = lockedSlot
+	}
+	if target < 1 {
+		return nil
+	}
+	sector := 0
+	for _, p := range profiles {
+		if p.Index == target && p.Enabled {
+			sector = p.Sector
+			break
+		}
+	}
+	if sector == 0 {
+		return nil // nothing configured to activate
+	}
+	if cur, err := dev.CurrentProfileSector(); err == nil && cur != sector {
+		problems = append(problems, fmt.Sprintf("active profile sector is %d, wanted %d (slot %d)", cur, sector, target))
+	}
+	return problems
+}
+
 // applySoftware writes the software-mode settings to the device. Device must
 // be in host mode (applyPolicy ensures it). Warnings are joined into a
 // *warningsError; hard failures (rate/DPI rejected) are returned plainly.
+// A desired polling rate the current connection cannot reach is reported as
+// a *deferredError instead: retrying the same write on the same connection
+// cannot succeed, and the rest of the settings still get written first.
 func (d *Daemon) applySoftware(dev *hidpp.Device, sw store.Software) error {
 	var warns []string
 
-	if err := dev.SetReportRate(sw.RateHz); err != nil {
-		warns = append(warns, fmt.Sprintf("report rate %d Hz: %v", sw.RateHz, err))
+	// Desired rate above the current connection's ceiling (8000 Hz wanted
+	// while USB-wired, which caps at 1000 Hz): defer rather than fail. The
+	// wireless attach re-applies automatically; the slow deferred re-check
+	// covers the case where no reconnect happens.
+	rateDeferred, ceiling := false, 0
+	if _, sup, err := dev.ReportRate(); err == nil && len(sup) > 0 && !rateInList(sup, sw.RateHz) {
+		rateDeferred = true
+		ceiling = sup[len(sup)-1]
+	}
+	if !rateDeferred {
+		if err := dev.SetReportRate(sw.RateHz); err != nil {
+			warns = append(warns, fmt.Sprintf("report rate %d Hz: %v", sw.RateHz, err))
+		}
 	}
 	if err := dev.SetDPI(sw.DPIX, sw.DPIY); err != nil {
 		warns = append(warns, fmt.Sprintf("DPI %d: %v", sw.DPIX, err))
@@ -363,10 +527,27 @@ func (d *Daemon) applySoftware(dev *hidpp.Device, sw store.Software) error {
 	for b, s := range [2]store.AnalogSet{sw.AnalogL, sw.AnalogR} {
 		warns = append(warns, applyAnalogSet(dev, b, s)...)
 	}
+	if rateDeferred {
+		msg := fmt.Sprintf("report rate %d Hz deferred: current connection supports up to %d Hz (8000 Hz needs LIGHTSPEED wireless)", sw.RateHz, ceiling)
+		if len(warns) > 0 {
+			msg = strings.Join(warns, "; ") + "; " + msg
+		}
+		return &deferredError{msg}
+	}
 	if len(warns) == 0 {
 		return nil
 	}
 	return &warningsError{warns}
+}
+
+// rateInList reports whether hz appears in the device's supported-rate list.
+func rateInList(list []int, hz int) bool {
+	for _, r := range list {
+		if r == hz {
+			return true
+		}
+	}
+	return false
 }
 
 // applyAnalogSet writes one button's analog settings, returning warnings for
@@ -392,57 +573,53 @@ func applyAnalogSet(dev *hidpp.Device, b int, s store.AnalogSet) []string {
 }
 
 // refreshLive re-reads values the mouse can change on its own (DPI button,
-// profile switch button, charging state).
+// profile switch button, charging state). devMu is held across the whole
+// read session so the device cannot vanish mid-refresh.
 func (d *Daemon) refreshLive() error {
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev == nil {
-		return ErrNotConnected
-	}
-
-	changed := false
-	if di, err := dev.DPI(); err == nil {
-		d.mu.Lock()
-		d.liveDPI = di.Current
-		d.mu.Unlock()
-	}
-	if cur, sup, err := dev.ReportRate(); err == nil {
-		d.mu.Lock()
-		d.liveRate, d.rateSupport = cur, sup
-		d.mu.Unlock()
-	}
-	if b, err := dev.Battery(); err == nil {
-		d.mu.Lock()
-		d.battery, d.batteryOK, d.charging = b, true, b.Charging
-		d.mu.Unlock()
-	}
-	if sec, err := dev.CurrentProfileSector(); err == nil {
-		d.mu.Lock()
-		if sec != d.activeSector {
-			d.activeSector = sec
-			d.activeSlot = 0
-			for _, p := range d.profiles {
-				if p.Sector == sec {
-					d.activeSlot = p.Index
-				}
-			}
-			changed = true
-		}
-		d.mu.Unlock()
-	}
-	// A profile switch changes actuation/haptics too.
-	for b := 0; b < 2; b++ {
-		if a, err := dev.AnalogConfig(b); err == nil {
+	return d.withDevice(func(dev *hidpp.Device) error {
+		changed := false
+		if di, err := dev.DPI(); err == nil {
 			d.mu.Lock()
-			d.analog[b], d.analogOK[b] = a, true
+			d.liveDPI = di.Current
 			d.mu.Unlock()
 		}
-	}
-	if changed {
-		d.trayUpdate()
-	}
-	return nil
+		if cur, sup, err := dev.ReportRate(); err == nil {
+			d.mu.Lock()
+			d.liveRate, d.rateSupport = cur, sup
+			d.mu.Unlock()
+		}
+		if b, err := dev.Battery(); err == nil {
+			d.mu.Lock()
+			d.battery, d.batteryOK, d.charging = b, true, b.Charging
+			d.mu.Unlock()
+		}
+		if sec, err := dev.CurrentProfileSector(); err == nil {
+			d.mu.Lock()
+			if sec != d.activeSector {
+				d.activeSector = sec
+				d.activeSlot = 0
+				for _, p := range d.profiles {
+					if p.Sector == sec {
+						d.activeSlot = p.Index
+					}
+				}
+				changed = true
+			}
+			d.mu.Unlock()
+		}
+		// A profile switch changes actuation/haptics too.
+		for b := 0; b < 2; b++ {
+			if a, err := dev.AnalogConfig(b); err == nil {
+				d.mu.Lock()
+				d.analog[b], d.analogOK[b] = a, true
+				d.mu.Unlock()
+			}
+		}
+		if changed {
+			d.trayUpdate()
+		}
+		return nil
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -475,16 +652,16 @@ func (d *Daemon) setMode(mode int) error {
 	if err != nil {
 		return err
 	}
-	if perr := d.applyPolicy(); perr != nil {
-		switch {
-		case errors.Is(perr, ErrNotConnected):
+	d.resetPending() // config change → fresh retry cycle
+	if warn, perr := d.applyPolicyTracked(); perr != nil {
+		if errors.Is(perr, ErrNotConnected) {
 			// Stored; the policy applies automatically on connect.
-		case asWarning(perr) != "":
-			d.setLastError(asWarning(perr))
-		default:
+		} else {
 			d.setLastError("apply after mode switch: " + perr.Error())
 			return perr
 		}
+	} else if warn != "" {
+		d.setLastError(warn)
 	}
 	// A mode switch changes what the device reports (onboard profiles vs
 	// software settings); refresh the live cache immediately.
@@ -522,16 +699,15 @@ func (d *Daemon) setSoftware(sw store.Software) error {
 	d.mu.Lock()
 	mode := d.cfg.Mode
 	d.mu.Unlock()
+	d.resetPending() // config change → fresh retry cycle
 	if mode == store.ModeSoftware {
-		if aerr := d.applyPolicy(); aerr != nil {
-			switch {
-			case errors.Is(aerr, ErrNotConnected):
-				// Stored; applies on connect.
-			case asWarning(aerr) != "":
-				d.setLastError(asWarning(aerr))
-			default:
+		if warn, aerr := d.applyPolicyTracked(); aerr != nil {
+			if !errors.Is(aerr, ErrNotConnected) {
 				return aerr
 			}
+			// Stored; applies on connect.
+		} else if warn != "" {
+			d.setLastError(warn)
 		}
 	}
 	d.trayUpdate()
@@ -568,28 +744,66 @@ func (d *Daemon) setAnalog(button int, s analogSetP) (string, error) {
 		return "", err
 	}
 
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev == nil || !d.connectedSnapshot() {
+	d.resetPending() // config change → fresh retry cycle
+	if !d.connectedSnapshot() {
 		return "stored (mouse offline — will apply on connect)", nil
 	}
 	if mode != store.ModeSoftware {
 		return "stored in software config; onboard-mode sector writes for analog settings are not firmware-verified yet", nil
 	}
 
-	d.devMu.Lock()
-	warns := applyAnalogSet(dev, button, set)
-	if a, err := dev.AnalogConfig(button); err == nil {
-		d.mu.Lock()
-		d.analog[button], d.analogOK[button] = a, true
-		d.mu.Unlock()
+	// One withDevice session covers the write and the read-back, so the
+	// device cannot be closed between the two (the old code fetched dev,
+	// released the lock, then used it — a use-after-close window).
+	var warns []string
+	var readback hidpp.AnalogConfig
+	var haveReadback bool
+	aerr := d.withDevice(func(dev *hidpp.Device) error {
+		warns = applyAnalogSet(dev, button, set)
+		if a, err := dev.AnalogConfig(button); err == nil {
+			readback, haveReadback = a, true
+			d.mu.Lock()
+			d.analog[button], d.analogOK[button] = a, true
+			d.mu.Unlock()
+		}
+		return nil
+	})
+	if aerr != nil {
+		if errors.Is(aerr, ErrNotConnected) {
+			return "stored (mouse went offline — will apply on connect)", nil
+		}
+		return "", aerr
 	}
-	d.devMu.Unlock()
+	if haveReadback {
+		// Confirm the firmware took the values; a mismatch marks the change
+		// unconfirmed so the retry engine re-applies it.
+		warns = append(warns, verifyAnalogSetOn(button, readback, set)...)
+	}
 	if len(warns) > 0 {
-		return strings.Join(warns, "; "), nil
+		why := strings.Join(warns, "; ")
+		d.notePending(why)
+		return why, nil
 	}
 	return "", nil
+}
+
+// verifyAnalogSetOn compares one button's read-back against the desired set,
+// using the same rapid-off convention as the writer (level 0 == off).
+func verifyAnalogSetOn(b int, a hidpp.AnalogConfig, s store.AnalogSet) []string {
+	var problems []string
+	if a.Actuation != s.Actuation {
+		problems = append(problems, fmt.Sprintf("button %d actuation read-back %d, wanted %d", b, a.Actuation, s.Actuation))
+	}
+	switch {
+	case s.RapidOff && a.RapidTrigger != 0:
+		problems = append(problems, fmt.Sprintf("button %d rapid-off not confirmed (device reports level %d)", b, a.RapidTrigger))
+	case !s.RapidOff && a.RapidTrigger != s.Rapid:
+		problems = append(problems, fmt.Sprintf("button %d rapid trigger read-back %d, wanted %d", b, a.RapidTrigger, s.Rapid))
+	}
+	if a.Haptics != s.Haptics {
+		problems = append(problems, fmt.Sprintf("button %d haptics read-back %d, wanted %d", b, a.Haptics, s.Haptics))
+	}
+	return problems
 }
 
 type analogSetP struct {
@@ -626,19 +840,27 @@ func (d *Daemon) setDPI(x, y int) error {
 		return err
 	}
 
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev == nil {
+	d.resetPending()
+	err = d.withDevice(func(dev *hidpp.Device) error {
+		if err := dev.SetDPI(x, y); err != nil {
+			return err
+		}
+		if di, err := dev.DPI(); err == nil {
+			d.mu.Lock()
+			d.liveDPI = di.Current
+			d.mu.Unlock()
+			if di.Current != x {
+				d.notePending(fmt.Sprintf("DPI read-back %d, wanted %d", di.Current, x))
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, ErrNotConnected) {
 		return nil // stored; the live setter runs on connect
 	}
-	if err := dev.SetDPI(x, y); err != nil {
+	if err != nil {
+		d.notePending(fmt.Sprintf("DPI %d/%d: %v", x, y, err))
 		return err
-	}
-	if di, err := dev.DPI(); err == nil {
-		d.mu.Lock()
-		d.liveDPI = di.Current
-		d.mu.Unlock()
 	}
 	d.trayUpdate()
 	return nil
@@ -688,19 +910,27 @@ func (d *Daemon) setRate(hz int) error {
 		return err
 	}
 
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev == nil {
+	d.resetPending()
+	err = d.withDevice(func(dev *hidpp.Device) error {
+		if err := dev.SetReportRate(hz); err != nil {
+			return err
+		}
+		if cur, sup, err := dev.ReportRate(); err == nil {
+			d.mu.Lock()
+			d.liveRate, d.rateSupport = cur, sup
+			d.mu.Unlock()
+			if cur != hz {
+				d.notePending(fmt.Sprintf("report rate read-back %d Hz, wanted %d Hz", cur, hz))
+			}
+		}
+		return nil
+	})
+	if errors.Is(err, ErrNotConnected) {
 		return nil // stored; the live setter runs on connect
 	}
-	if err := dev.SetReportRate(hz); err != nil {
+	if err != nil {
+		d.notePending(fmt.Sprintf("report rate %d Hz: %v", hz, err))
 		return err
-	}
-	if cur, sup, err := dev.ReportRate(); err == nil {
-		d.mu.Lock()
-		d.liveRate, d.rateSupport = cur, sup
-		d.mu.Unlock()
 	}
 	d.trayUpdate()
 	return nil
@@ -736,23 +966,23 @@ func (d *Daemon) switchProfile(slot int) error {
 	if err := d.validateSlot(slot); err != nil {
 		return err
 	}
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev == nil {
-		return ErrNotConnected
-	}
 	sector, err := d.slotSector(slot)
 	if err != nil {
 		return err
 	}
-	if err := dev.SetCurrentProfileSector(sector); err != nil {
+	if err := d.withDevice(func(dev *hidpp.Device) error {
+		return dev.SetCurrentProfileSector(sector)
+	}); err != nil {
 		return err
 	}
 	d.mu.Lock()
 	d.activeSector, d.activeSlot = sector, slot
 	d.cfg.LastActiveSlot = slot
-	_ = store.SaveConfig(d.cfg)
+	if serr := store.SaveConfig(d.cfg); serr != nil {
+		// The device switch succeeded; only persistence failed. Keep the
+		// operation successful but make the loss visible.
+		d.log("persist LastActiveSlot after profile switch: %v", serr)
+	}
 	d.mu.Unlock()
 	_ = d.refreshLive() // profile switch changes analog + rate; re-read
 	d.trayUpdate()
@@ -763,18 +993,16 @@ func (d *Daemon) readProfile(slot int) (any, error) {
 	if err := d.validateSlot(slot); err != nil {
 		return nil, err
 	}
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev == nil {
-		return nil, ErrNotConnected
-	}
 	sector, err := d.slotSector(slot)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := dev.ReadSector(sector)
-	if err != nil {
+	var raw []byte
+	if err := d.withDevice(func(dev *hidpp.Device) error {
+		r, rerr := dev.ReadSector(sector)
+		raw = r
+		return rerr
+	}); err != nil {
 		return nil, err
 	}
 	d.mu.Lock()
@@ -830,12 +1058,6 @@ func (d *Daemon) writeProfile(slot int, patch profilePatch) error {
 	if err := d.validateSlot(slot); err != nil {
 		return err
 	}
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev == nil {
-		return ErrNotConnected
-	}
 	d.mu.Lock()
 	mode := d.cfg.Mode
 	d.mu.Unlock()
@@ -847,19 +1069,13 @@ func (d *Daemon) writeProfile(slot int, patch profilePatch) error {
 		return err
 	}
 
+	// Pure validation that does not need the device.
 	if patch.Name != nil {
 		if r := []rune(*patch.Name); len(r) > 24 {
 			return fmt.Errorf("profile name too long (%d runes, max 24)", len(r))
 		}
-		if err := dev.SetProfileName(sector, *patch.Name); err != nil {
-			return fmt.Errorf("set name: %w", err)
-		}
 	}
-	if patch.Enabled != nil {
-		if err := dev.SetProfileEnabled(slot, *patch.Enabled); err != nil {
-			return fmt.Errorf("set enabled: %w", err)
-		}
-	}
+	resX, resY, haveRes := 0, 0, false
 	if patch.DPIX != nil || patch.DPIY != nil {
 		d.mu.Lock()
 		var cur ProfileView
@@ -869,31 +1085,52 @@ func (d *Daemon) writeProfile(slot int, patch profilePatch) error {
 			}
 		}
 		d.mu.Unlock()
-		x, y := cur.DPIX, cur.DPIY
+		resX, resY = cur.DPIX, cur.DPIY
 		if patch.DPIX != nil {
-			x = *patch.DPIX
+			resX = *patch.DPIX
 		}
 		if patch.DPIY != nil {
-			y = *patch.DPIY
+			resY = *patch.DPIY
 		}
-		if x < 100 || x > hidpp.MaxDPI || y < 100 || y > hidpp.MaxDPI {
+		if resX < 100 || resX > hidpp.MaxDPI || resY < 100 || resY > hidpp.MaxDPI {
 			return fmt.Errorf("DPI out of range 100..%d", hidpp.MaxDPI)
 		}
-		if err := dev.WriteProfileResolution(sector, x, y); err != nil {
-			return fmt.Errorf("set resolution: %w", err)
-		}
-	}
-	if patch.RateHz != nil {
-		if err := dev.SetProfileReportRateHz(sector, *patch.RateHz); err != nil {
-			return fmt.Errorf("set report rate: %w", err)
-		}
+		haveRes = true
 	}
 
-	// Refresh the cached profile list (names/rates/enabled flags changed).
-	if ps, err := dev.Profiles(); err == nil {
-		d.mu.Lock()
-		d.profiles = ps
-		d.mu.Unlock()
+	// All writes in one device session: the profile cannot be left
+	// half-written by a device swap, and the cached-list refresh rides the
+	// same handle.
+	if err := d.withDevice(func(dev *hidpp.Device) error {
+		if patch.Name != nil {
+			if err := dev.SetProfileName(sector, *patch.Name); err != nil {
+				return fmt.Errorf("set name: %w", err)
+			}
+		}
+		if patch.Enabled != nil {
+			if err := dev.SetProfileEnabled(slot, *patch.Enabled); err != nil {
+				return fmt.Errorf("set enabled: %w", err)
+			}
+		}
+		if haveRes {
+			if err := dev.WriteProfileResolution(sector, resX, resY); err != nil {
+				return fmt.Errorf("set resolution: %w", err)
+			}
+		}
+		if patch.RateHz != nil {
+			if err := dev.SetProfileReportRateHz(sector, *patch.RateHz); err != nil {
+				return fmt.Errorf("set report rate: %w", err)
+			}
+		}
+		// Refresh the cached profile list (names/rates/enabled flags changed).
+		if ps, err := dev.Profiles(); err == nil {
+			d.mu.Lock()
+			d.profiles = ps
+			d.mu.Unlock()
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	// A rate edit reloads the profile, which can change actuation/haptics and
 	// the active sector; re-read the live state so the cache stays honest.
@@ -919,16 +1156,14 @@ func (d *Daemon) rescan() (any, error) {
 		if err := d.refreshLive(); err != nil {
 			return nil, err
 		}
-		d.devMu.Lock()
-		dev := d.dev
-		d.devMu.Unlock()
-		if dev != nil {
+		_ = d.withDevice(func(dev *hidpp.Device) error {
 			if ps, err := dev.Profiles(); err == nil {
 				d.mu.Lock()
 				d.profiles = ps
 				d.mu.Unlock()
 			}
-		}
+			return nil
+		})
 	} else if !connecting {
 		go d.connectAsync()
 	}
@@ -958,27 +1193,37 @@ func (d *Daemon) importHits(code string) (any, error) {
 		return nil, err
 	}
 
-	applied := false
-	warning := ""
 	d.mu.Lock()
 	swL, swR := d.cfg.Software.AnalogL, d.cfg.Software.AnalogR
 	d.mu.Unlock()
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev != nil && d.connectedSnapshot() && mode == store.ModeSoftware {
-		d.devMu.Lock()
+
+	applied := false
+	warning := ""
+	d.resetPending() // config change → fresh retry cycle
+	connected := d.connectedSnapshot()
+	switch {
+	case connected && mode == store.ModeSoftware:
 		var warns []string
-		warns = append(warns, applyAnalogSet(dev, 0, swL)...)
-		warns = append(warns, applyAnalogSet(dev, 1, swR)...)
-		d.devMu.Unlock()
-		applied = true
-		if len(warns) > 0 {
-			warning = strings.Join(warns, "; ")
+		aerr := d.withDevice(func(dev *hidpp.Device) error {
+			warns = append(warns, applyAnalogSet(dev, 0, swL)...)
+			warns = append(warns, applyAnalogSet(dev, 1, swR)...)
+			return nil
+		})
+		switch {
+		case errors.Is(aerr, ErrNotConnected):
+			warning = "stored; will apply on connect"
+		case aerr != nil:
+			return nil, aerr
+		default:
+			applied = true
+			if len(warns) > 0 {
+				warning = strings.Join(warns, "; ")
+				d.notePending(warning)
+			}
 		}
-	} else if dev != nil && d.connectedSnapshot() {
+	case connected:
 		warning = "stored; onboard-mode sector writes for analog settings are not firmware-verified yet"
-	} else {
+	default:
 		warning = "stored; will apply on connect"
 	}
 
@@ -1030,21 +1275,23 @@ func (d *Daemon) backup() (string, error) {
 	var sectors []store.ProfileSector
 	warning := ""
 	if connected {
-		d.devMu.Lock()
-		dev := d.dev
-		d.devMu.Unlock()
-		if dev == nil {
-			return "", ErrNotConnected
-		}
-		for _, p := range profiles {
-			raw, err := dev.ReadSector(p.Sector)
-			if err != nil {
-				return "", fmt.Errorf("read sector %d (slot %d): %w", p.Sector, p.Index, err)
+		// Read every sector in one device session so the backup is a
+		// consistent snapshot and the handle cannot vanish mid-read.
+		aerr := d.withDevice(func(dev *hidpp.Device) error {
+			for _, p := range profiles {
+				raw, err := dev.ReadSector(p.Sector)
+				if err != nil {
+					return fmt.Errorf("read sector %d (slot %d): %w", p.Sector, p.Index, err)
+				}
+				sectors = append(sectors, store.ProfileSector{
+					Slot: p.Index, Sector: p.Sector, Enabled: p.Enabled, Name: p.Name,
+					RawB64: base64.StdEncoding.EncodeToString(raw),
+				})
 			}
-			sectors = append(sectors, store.ProfileSector{
-				Slot: p.Index, Sector: p.Sector, Enabled: p.Enabled, Name: p.Name,
-				RawB64: base64.StdEncoding.EncodeToString(raw),
-			})
+			return nil
+		})
+		if aerr != nil {
+			return "", aerr // ErrNotConnected included
 		}
 	} else {
 		warning = "mouse offline — backup contains config only, no onboard sectors"
@@ -1077,47 +1324,53 @@ func (d *Daemon) restore(name string) error {
 	}
 
 	if len(bf.Profiles) > 0 {
-		d.devMu.Lock()
-		dev := d.dev
-		d.devMu.Unlock()
-		if dev == nil {
-			return ErrNotConnected // config restored, but sectors need the mouse
-		}
-		d.mu.Lock()
-		count := d.pinfo.Count
-		d.mu.Unlock()
-		for _, ps := range bf.Profiles {
-			if ps.Sector < 1 || (count > 0 && ps.Sector > count) {
-				return fmt.Errorf("backup sector %d out of range (device has %d)", ps.Sector, count)
+		// Validate every sector against the device *before* writing any, so a
+		// bad backup cannot leave onboard memory half-restored. All writes
+		// happen in one device session.
+		aerr := d.withDevice(func(dev *hidpp.Device) error {
+			count := 0
+			if pi, err := dev.ProfileInfo(); err == nil {
+				count = pi.Count
 			}
-			raw, err := base64.StdEncoding.DecodeString(ps.RawB64)
-			if err != nil {
-				return fmt.Errorf("backup sector %d: bad base64: %w", ps.Sector, err)
+			raws := make([][]byte, len(bf.Profiles))
+			for i, ps := range bf.Profiles {
+				if ps.Sector < 1 || (count > 0 && ps.Sector > count) {
+					return fmt.Errorf("backup sector %d out of range (device has %d)", ps.Sector, count)
+				}
+				raw, err := base64.StdEncoding.DecodeString(ps.RawB64)
+				if err != nil {
+					return fmt.Errorf("backup sector %d: bad base64: %w", ps.Sector, err)
+				}
+				raws[i] = raw
 			}
-			d.devMu.Lock()
-			err = dev.WriteSectorRaw(ps.Sector, raw)
-			d.devMu.Unlock()
-			if err != nil {
-				return fmt.Errorf("restore sector %d: %w", ps.Sector, err)
+			for i, ps := range bf.Profiles {
+				if err := dev.WriteSectorRaw(ps.Sector, raws[i]); err != nil {
+					return fmt.Errorf("restore sector %d: %w", ps.Sector, err)
+				}
 			}
+			return nil
+		})
+		if aerr != nil {
+			return aerr // config restored, but sectors failed or need the mouse
 		}
 		// Re-read profiles and re-apply policy.
-		d.devMu.Lock()
-		dev = d.dev
-		d.devMu.Unlock()
-		if ps, err := dev.Profiles(); err == nil {
-			d.mu.Lock()
-			d.profiles = ps
-			d.mu.Unlock()
-		}
+		_ = d.withDevice(func(dev *hidpp.Device) error {
+			if ps, err := dev.Profiles(); err == nil {
+				d.mu.Lock()
+				d.profiles = ps
+				d.mu.Unlock()
+			}
+			return nil
+		})
 	}
 
-	if perr := d.applyPolicy(); perr != nil && !errors.Is(perr, ErrNotConnected) {
-		if w := asWarning(perr); w != "" {
-			d.setLastError(w)
-		} else {
+	d.resetPending()
+	if warn, perr := d.applyPolicyTracked(); perr != nil {
+		if !errors.Is(perr, ErrNotConnected) {
 			d.setLastError("apply after restore: " + perr.Error())
 		}
+	} else if warn != "" {
+		d.setLastError(warn)
 	}
 	d.trayUpdate()
 	return nil

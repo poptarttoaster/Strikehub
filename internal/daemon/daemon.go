@@ -6,6 +6,7 @@
 package daemon
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,11 +35,12 @@ type Logf func(format string, args ...any)
 // Daemon is the core object. All exported methods are safe for concurrent
 // use; device IO is serialised by devMu, cached state by mu.
 //
-// Lock discipline: devMu is never held while acquiring mu is forbidden only
-// in one direction — mu may be taken alone, devMu may be taken alone, but
-// never mu → devMu (the monitor takes mu only; device ops take devMu only;
-// applyPolicy copies its inputs under mu, releases, then does IO under
-// devMu).
+// Lock discipline (one order, no exceptions): devMu before mu. devMu is
+// held across every device transaction — the withDevice helper takes it for
+// the whole callback body, so a device can never be closed or swapped while
+// an operation is in flight. mu may be taken alone, and may be taken while
+// holding devMu; it must never be taken before devMu in the same call
+// chain. Cached-state readers (Snapshot, trayUpdate) only take mu.
 type Daemon struct {
 	mu   sync.Mutex
 	cfg  *store.Config
@@ -49,6 +51,19 @@ type Daemon struct {
 	// device (guarded by devMu)
 	devMu sync.Mutex
 	dev   *hidpp.Device
+
+	// pending tracks desired settings that have not been confirmed on the
+	// device yet (guarded by mu). The monitor loop retries applyPolicy with
+	// bounded backoff while pending stays set; a successful, verified apply
+	// clears it. Reconnects and config changes start a fresh retry cycle.
+	// pendingDeferred marks a reason outside the daemon's control (e.g. the
+	// desired polling rate exceeds the current connection's ceiling): those
+	// retry on a slow schedule and never count toward the attempt ceiling.
+	pending         bool
+	pendingWhy      string
+	pendingAttempts int
+	pendingNext     time.Time
+	pendingDeferred bool
 
 	// cached device state (guarded by mu)
 	connected    bool
@@ -134,6 +149,166 @@ func (d *Daemon) Done() <-chan struct{} { return d.done }
 // ShutdownRequested lets the API's Quit method signal main to exit.
 func (d *Daemon) ShutdownRequested() { d.Shutdown() }
 
+// withDevice runs fn against the current device with devMu held for the
+// whole call, so the device can never be closed or replaced mid-transaction
+// (the old fetch-then-release pattern allowed exactly that race). fn may
+// take d.mu — the lock order is devMu before mu, never the reverse.
+func (d *Daemon) withDevice(fn func(dev *hidpp.Device) error) error {
+	d.devMu.Lock()
+	defer d.devMu.Unlock()
+	dev := d.dev
+	if dev == nil {
+		return ErrNotConnected
+	}
+	return fn(dev)
+}
+
+// ---------------------------------------------------------------------------
+// Pending-settings bookkeeping (all guarded by mu)
+// ---------------------------------------------------------------------------
+
+// maxPendingAttempts bounds the automatic retry cycle: after this many
+// consecutive failures at the backoff ceiling the daemon stops hammering the
+// device and waits for the next config change or reconnect to try again.
+const maxPendingAttempts = 20
+
+// notePending records that the desired settings are not confirmed on the
+// device. The first failure schedules an immediate retry on the next monitor
+// tick; later failures are spaced by bounded backoff (see pendingDelay).
+func (d *Daemon) notePending(why string) {
+	d.mu.Lock()
+	d.pending = true
+	d.pendingWhy = why
+	if d.pendingAttempts == 0 {
+		d.pendingNext = time.Now()
+	}
+	d.mu.Unlock()
+	d.log("settings not confirmed (%s) — retry scheduled", why)
+}
+
+// clearPending marks the desired settings confirmed on the device.
+func (d *Daemon) clearPending() {
+	d.mu.Lock()
+	was := d.pending
+	d.pending = false
+	d.pendingWhy = ""
+	d.pendingAttempts = 0
+	d.pendingNext = time.Time{}
+	d.pendingDeferred = false
+	d.mu.Unlock()
+	if was {
+		d.log("pending settings confirmed on device")
+	}
+}
+
+// resetPending starts a fresh retry cycle (config change or reconnect).
+func (d *Daemon) resetPending() {
+	d.mu.Lock()
+	d.pending = false
+	d.pendingWhy = ""
+	d.pendingAttempts = 0
+	d.pendingNext = time.Time{}
+	d.pendingDeferred = false
+	d.mu.Unlock()
+}
+
+// deferredRetry is how long a deferred apply waits before re-checking.
+// Deferrals are conditions the daemon cannot fix by retrying harder — the
+// desired polling rate above the current connection's ceiling, for example
+// — so the check rides a slow schedule instead of the attempt backoff and
+// a wireless/wired reconnect re-applies sooner anyway.
+const deferredRetry = 5 * time.Minute
+
+// deferredError marks an apply that cannot proceed until a condition
+// outside the daemon changes. It is reported like a warning (the stored
+// config stays the desired state) but schedules a deferred re-check.
+type deferredError struct{ msg string }
+
+func (e *deferredError) Error() string { return e.msg }
+
+// notePendingDeferred records a deferred reason with the slow schedule.
+func (d *Daemon) notePendingDeferred(why string) {
+	d.mu.Lock()
+	d.pending = true
+	d.pendingWhy = why
+	d.pendingAttempts = 0
+	d.pendingDeferred = true
+	d.pendingNext = time.Now().Add(deferredRetry)
+	d.mu.Unlock()
+	d.log("settings deferred (%s) — re-checking in %v", why, deferredRetry)
+}
+
+// pendingDelay returns the bounded backoff for the given attempt count:
+// 500ms doubling up to 15s, matching the connect backoff curve.
+func pendingDelay(attempts int) time.Duration {
+	return backoffFor(attempts)
+}
+
+// pendingDue reports whether a retry is scheduled and due now.
+func (d *Daemon) pendingDue() (bool, string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.pending || d.pendingAttempts >= maxPendingAttempts {
+		return false, ""
+	}
+	if time.Now().Before(d.pendingNext) {
+		return false, ""
+	}
+	return true, d.pendingWhy
+}
+
+// retryPending runs one scheduled retry of the apply engine. Success clears
+// the pending state; a deferral reschedules on the slow schedule; a hard
+// failure spaces out the next attempt and, once the attempt ceiling is
+// reached, logs that automatic retries are paused. Going offline does not
+// consume attempts — connectAsync re-applies on the next connection.
+func (d *Daemon) retryPending() {
+	warn, err := d.applyPolicyTracked()
+	if err == nil && warn == "" {
+		return // applyPolicyTracked cleared pending on success
+	}
+	if errors.Is(err, ErrNotConnected) {
+		return // deferred to reconnect; nothing to burn attempts on
+	}
+
+	d.mu.Lock()
+	deferred := d.pendingDeferred
+	d.mu.Unlock()
+	if deferred {
+		// The condition is unchanged (e.g. still wired): keep the slow
+		// schedule. applyPolicyTracked re-armed pendingNext via
+		// notePendingDeferred; make sure it stays armed even if the latest
+		// apply produced a plain warning instead.
+		d.mu.Lock()
+		if d.pendingNext.Before(time.Now()) {
+			d.pendingNext = time.Now().Add(deferredRetry)
+		}
+		d.mu.Unlock()
+		d.log("settings still deferred (%s) — next check in %v", warn, deferredRetry)
+		return
+	}
+
+	d.mu.Lock()
+	d.pendingAttempts++
+	attempts := d.pendingAttempts
+	d.mu.Unlock()
+	if attempts >= maxPendingAttempts {
+		d.mu.Lock()
+		d.pendingNext = time.Now().Add(24 * time.Hour) // effectively paused
+		d.mu.Unlock()
+		d.log("settings still not confirmed after %d attempts — automatic retry paused until the next change or reconnect", attempts)
+		return
+	}
+	d.mu.Lock()
+	d.pendingNext = time.Now().Add(pendingDelay(attempts))
+	d.mu.Unlock()
+	why := err
+	if why == nil {
+		why = errors.New(warn)
+	}
+	d.log("pending retry %d/%d failed: %v", attempts, maxPendingAttempts, why)
+}
+
 // ---------------------------------------------------------------------------
 // Monitor loop: connect with bounded backoff, health-check, recover.
 // ---------------------------------------------------------------------------
@@ -189,7 +364,12 @@ func (d *Daemon) monitorLoop() {
 		if tick%3 == 0 { // ~6s health check
 			if err := d.health(); err != nil {
 				d.markOffline(err)
+				continue
 			}
+		}
+		// Retry unconfirmed settings with bounded backoff while connected.
+		if due, _ := d.pendingDue(); due {
+			d.retryPending()
 		}
 	}
 }
@@ -218,14 +398,10 @@ func (d *Daemon) pollLoop() {
 }
 
 func (d *Daemon) health() error {
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev == nil {
-		return ErrNotConnected
-	}
-	_, err := dev.Ping()
-	return err
+	return d.withDevice(func(dev *hidpp.Device) error {
+		_, err := dev.Ping()
+		return err
+	})
 }
 
 func (d *Daemon) markOffline(err error) {
@@ -303,9 +479,15 @@ func (d *Daemon) connectAsync() {
 		d.log("connect warning: %s", w)
 	}
 
-	if perr := d.applyPolicy(); perr != nil {
-		d.setLastError("apply policy: " + perr.Error())
-		d.log("apply policy failed: %v", perr)
+	// A fresh connection starts a fresh retry cycle for the pending state.
+	d.resetPending()
+	if warn, perr := d.applyPolicyTracked(); perr != nil {
+		if !errors.Is(perr, ErrNotConnected) {
+			d.setLastError("apply policy: " + perr.Error())
+			d.log("apply policy failed: %v", perr)
+		}
+	} else if warn != "" {
+		d.setLastError(warn)
 	}
 	// applyPolicy may have changed what the device reports; refresh the live
 	// cache so GetState doesn't serve pre-apply values until the next poll.
@@ -372,7 +554,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		var p struct {
 			Pid int `json:"pid"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if p.Pid <= 0 {
 			return nil, errors.New("RegisterGUI: missing pid")
 		}
@@ -388,7 +572,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		var p struct {
 			Slot int `json:"slot"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.switchProfile(p.Slot); err != nil {
 			return nil, err
 		}
@@ -398,7 +584,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		var p struct {
 			Slot int `json:"slot"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		return d.readProfile(p.Slot)
 
 	case "WriteProfile":
@@ -406,7 +594,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 			Slot  int           `json:"slot"`
 			Patch profilePatch  `json:"patch"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.writeProfile(p.Slot, p.Patch); err != nil {
 			return nil, err
 		}
@@ -416,7 +606,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		var p struct {
 			Mode int `json:"mode"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.setMode(p.Mode); err != nil {
 			return nil, err
 		}
@@ -426,7 +618,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		var p struct {
 			Software store.Software `json:"software"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.setSoftware(p.Software); err != nil {
 			return nil, err
 		}
@@ -443,7 +637,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 			Button int         `json:"button"`
 			Set    analogSetP  `json:"set"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		warn, err := d.setAnalog(p.Button, p.Set)
 		if err != nil {
 			return nil, err
@@ -457,7 +653,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 			X int `json:"dpiX"`
 			Y int `json:"dpiY"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.setDPI(p.X, p.Y); err != nil {
 			return nil, err
 		}
@@ -467,7 +665,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		var p struct {
 			Hz int `json:"hz"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.setRate(p.Hz); err != nil {
 			return nil, err
 		}
@@ -477,7 +677,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		var p struct {
 			Code string `json:"code"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		return d.importHits(p.Code)
 
 	case "ExportHits":
@@ -501,7 +703,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		var p struct {
 			Name string `json:"name"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.restore(p.Name); err != nil {
 			return nil, err
 		}
@@ -511,7 +715,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		var p struct {
 			Enabled bool `json:"enabled"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.setAutostart(p.Enabled); err != nil {
 			return nil, err
 		}
@@ -521,7 +727,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		var p struct {
 			Slot int `json:"slot"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.setDefaultSlot(p.Slot); err != nil {
 			return nil, err
 		}
@@ -532,7 +740,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 			Enabled bool `json:"enabled"`
 			Slot    int  `json:"slot"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.setLock(p.Enabled, p.Slot); err != nil {
 			return nil, err
 		}
@@ -543,7 +753,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 			Source int `json:"source"`
 			Target int `json:"target"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.DuplicateProfile(p.Source, p.Target); err != nil {
 			return nil, err
 		}
@@ -553,7 +765,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		var p struct {
 			Slot int `json:"slot"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		return d.ExportProfile(p.Slot)
 
 	case "ImportProfile":
@@ -561,7 +775,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 			Doc    map[string]any `json:"doc"`
 			Target int            `json:"target"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.ImportProfile(p.Doc, p.Target); err != nil {
 			return nil, err
 		}
@@ -575,7 +791,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 			Code  int    `json:"code"`
 			Mods  int    `json:"mods"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.setProfileButton(p.Slot, p.Index, p.Kind, p.Code, p.Mods); err != nil {
 			return nil, err
 		}
@@ -589,7 +807,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 			Name     string         `json:"name"`
 			Software store.Software `json:"software"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.saveSoftwareProfile(p.Name, p.Software); err != nil {
 			return nil, err
 		}
@@ -599,7 +819,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		var p struct {
 			Name string `json:"name"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.deleteSoftwareProfile(p.Name); err != nil {
 			return nil, err
 		}
@@ -609,7 +831,9 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		var p struct {
 			Name string `json:"name"`
 		}
-		decode(params, &p)
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
 		if err := d.applySoftwareProfile(p.Name); err != nil {
 			return nil, err
 		}
@@ -624,11 +848,22 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 	}
 }
 
-func decode(params json.RawMessage, v any) {
+// decode unmarshals API params into v. It is strict: malformed JSON, wrong
+// field types, or trailing data after the top-level value are errors, so a
+// bad request can never be silently treated as a zero-valued parameter (the
+// old behaviour ignored unmarshal errors entirely and acted on defaults).
+func decode(params json.RawMessage, v any) error {
 	if len(params) == 0 {
-		return
+		return nil
 	}
-	_ = json.Unmarshal(params, v)
+	dec := json.NewDecoder(bytes.NewReader(params))
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("bad params: %w", err)
+	}
+	if dec.More() {
+		return errors.New("bad params: trailing data after JSON value")
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -706,13 +941,21 @@ func (d *Daemon) openGUI() {
 	d.mu.Lock()
 	pid := d.guiPid
 	d.mu.Unlock()
-	if pid > 0 && processAlive(pid) {
+	if pid > 0 && processAlive(pid) && isStrikeHubGUI(pid) {
 		err := syscall.Kill(pid, syscall.SIGUSR1)
 		if err == nil {
 			d.log("gui running (pid %d) — signalled to open window", pid)
 			return
 		}
 		d.log("signalling GUI pid %d failed: %v — launching a new one", pid, err)
+	} else if pid > 0 {
+		// The registered pid is gone (or was recycled by another process):
+		// forget it so a later spawn starts from a clean state.
+		d.mu.Lock()
+		if d.guiPid == pid {
+			d.guiPid = 0
+		}
+		d.mu.Unlock()
 	}
 	d.spawnGUI()
 }
@@ -728,21 +971,42 @@ func processAlive(pid int) bool {
 	return p.Signal(syscall.Signal(0)) == nil
 }
 
+// isStrikeHubGUI reports whether pid belongs to a strikehub-gui process.
+// A liveness check alone is not enough: pids get recycled, and signalling a
+// recycled pid with SIGUSR1 would hit an unrelated process. /proc/<pid>/comm
+// holds the executable name (truncated to 15 chars; "strikehub-gui" fits).
+func isStrikeHubGUI(pid int) bool {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(data)) == "strikehub-gui"
+}
+
 // spawnGUI launches the StrikeHub GUI next to the daemon binary (or on PATH),
 // detached from the daemon's process group, with STRIKEHUB_SHOW=1 so it shows
 // its window straight away.
 func (d *Daemon) spawnGUI() {
-	exe, err := os.Executable()
-	if err == nil {
+	// Prefer the GUI installed next to this daemon (typical layout: both in
+	// ~/.local/bin or /usr/bin). If it is not there, search PATH. A
+	// standalone daemon binary must never fall back to re-executing itself
+	// — the old code called LookPath on its own executable path, which
+	// always succeeded and launched a second daemon instead of the GUI.
+	bin := ""
+	if exe, err := os.Executable(); err == nil {
 		candidate := filepath.Join(filepath.Dir(exe), "strikehub-gui")
 		if _, err := os.Stat(candidate); err == nil {
-			exe = candidate
+			bin = candidate
 		}
 	}
-	bin, err := exec.LookPath(exe)
-	if err != nil {
-		d.setLastError("GUI binary not found (build strikehub-gui next to the daemon)")
-		d.log("gui launch failed: %v", err)
+	if bin == "" {
+		if p, err := exec.LookPath("strikehub-gui"); err == nil {
+			bin = p
+		}
+	}
+	if bin == "" {
+		d.setLastError("GUI binary not found (build strikehub-gui next to the daemon or in PATH)")
+		d.log("gui launch failed: strikehub-gui not found next to daemon or in PATH")
 		return
 	}
 	cmd := exec.Command(bin)

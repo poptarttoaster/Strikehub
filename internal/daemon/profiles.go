@@ -117,12 +117,6 @@ func (d *Daemon) DuplicateProfile(src, dst int) error {
 	if err := d.validateSlot(dst); err != nil {
 		return err
 	}
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev == nil {
-		return ErrNotConnected
-	}
 	d.mu.Lock()
 	mode := d.cfg.Mode
 	d.mu.Unlock()
@@ -138,39 +132,47 @@ func (d *Daemon) DuplicateProfile(src, dst int) error {
 		return err
 	}
 
-	raw, err := dev.ReadSector(srcSector)
-	if err != nil {
-		return fmt.Errorf("read source sector: %w", err)
-	}
-	if err := dev.WriteSectorRaw(dstSector, raw); err != nil {
-		return fmt.Errorf("write target sector: %w", err)
-	}
-	// Rename the copy so slots stay distinguishable.
-	d.mu.Lock()
-	var srcName string
-	for _, p := range d.profiles {
-		if p.Index == src {
-			srcName = p.Name
+	// Read + write + rename + enable in one device session so the copy
+	// cannot be left half-done and the handle cannot vanish mid-transaction.
+	err = d.withDevice(func(dev *hidpp.Device) error {
+		raw, err := dev.ReadSector(srcSector)
+		if err != nil {
+			return fmt.Errorf("read source sector: %w", err)
 		}
-	}
-	d.mu.Unlock()
-	copyName := "Copy of " + srcName
-	if copyName == "Copy of " {
-		copyName = fmt.Sprintf("Copy of slot %d", src)
-	}
-	if r := []rune(copyName); len(r) > 24 {
-		copyName = string(r[:24])
-	}
-	if err := dev.SetProfileName(dstSector, copyName); err != nil {
-		return fmt.Errorf("rename copy: %w", err)
-	}
-	if err := dev.SetProfileEnabled(dst, true); err != nil {
-		return fmt.Errorf("enable copy: %w", err)
-	}
-	if ps, err := dev.Profiles(); err == nil {
+		if err := dev.WriteSectorRaw(dstSector, raw); err != nil {
+			return fmt.Errorf("write target sector: %w", err)
+		}
+		// Rename the copy so slots stay distinguishable.
 		d.mu.Lock()
-		d.profiles = ps
+		var srcName string
+		for _, p := range d.profiles {
+			if p.Index == src {
+				srcName = p.Name
+			}
+		}
 		d.mu.Unlock()
+		copyName := "Copy of " + srcName
+		if copyName == "Copy of " {
+			copyName = fmt.Sprintf("Copy of slot %d", src)
+		}
+		if r := []rune(copyName); len(r) > 24 {
+			copyName = string(r[:24])
+		}
+		if err := dev.SetProfileName(dstSector, copyName); err != nil {
+			return fmt.Errorf("rename copy: %w", err)
+		}
+		if err := dev.SetProfileEnabled(dst, true); err != nil {
+			return fmt.Errorf("enable copy: %w", err)
+		}
+		if ps, err := dev.Profiles(); err == nil {
+			d.mu.Lock()
+			d.profiles = ps
+			d.mu.Unlock()
+		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	d.trayUpdate()
 	return nil
@@ -182,18 +184,16 @@ func (d *Daemon) ExportProfile(slot int) (any, error) {
 	if err := d.validateSlot(slot); err != nil {
 		return nil, err
 	}
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev == nil {
-		return nil, ErrNotConnected
-	}
 	sector, err := d.slotSector(slot)
 	if err != nil {
 		return nil, err
 	}
-	raw, err := dev.ReadSector(sector)
-	if err != nil {
+	var raw []byte
+	if err := d.withDevice(func(dev *hidpp.Device) error {
+		r, rerr := dev.ReadSector(sector)
+		raw = r
+		return rerr
+	}); err != nil {
 		return nil, err
 	}
 	d.mu.Lock()
@@ -229,12 +229,6 @@ func (d *Daemon) ImportProfile(doc map[string]any, target int) error {
 	if err := d.validateSlot(target); err != nil {
 		return err
 	}
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev == nil {
-		return ErrNotConnected
-	}
 	d.mu.Lock()
 	mode := d.cfg.Mode
 	d.mu.Unlock()
@@ -245,16 +239,22 @@ func (d *Daemon) ImportProfile(doc map[string]any, target int) error {
 	if err != nil {
 		return err
 	}
-	if err := dev.WriteSectorRaw(sector, raw); err != nil {
+	// Write + enable + cache refresh in one device session.
+	if err := d.withDevice(func(dev *hidpp.Device) error {
+		if err := dev.WriteSectorRaw(sector, raw); err != nil {
+			return err
+		}
+		if err := dev.SetProfileEnabled(target, true); err != nil {
+			return fmt.Errorf("enable target: %w", err)
+		}
+		if ps, err := dev.Profiles(); err == nil {
+			d.mu.Lock()
+			d.profiles = ps
+			d.mu.Unlock()
+		}
+		return nil
+	}); err != nil {
 		return err
-	}
-	if err := dev.SetProfileEnabled(target, true); err != nil {
-		return fmt.Errorf("enable target: %w", err)
-	}
-	if ps, err := dev.Profiles(); err == nil {
-		d.mu.Lock()
-		d.profiles = ps
-		d.mu.Unlock()
 	}
 	d.trayUpdate()
 	return nil
@@ -388,12 +388,6 @@ func (d *Daemon) setProfileButton(slot, index int, kind string, code, mods int) 
 	if err := d.validateSlot(slot); err != nil {
 		return err
 	}
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev == nil {
-		return ErrNotConnected
-	}
 	d.mu.Lock()
 	mode := d.cfg.Mode
 	d.mu.Unlock()
@@ -420,13 +414,19 @@ func (d *Daemon) setProfileButton(slot, index int, kind string, code, mods int) 
 	default:
 		return fmt.Errorf("unknown button kind %q", kind)
 	}
-	if err := dev.SetProfileButton(sector, index, a); err != nil {
+	// Write + cache refresh in one device session.
+	if err := d.withDevice(func(dev *hidpp.Device) error {
+		if err := dev.SetProfileButton(sector, index, a); err != nil {
+			return err
+		}
+		if ps, perr := dev.Profiles(); perr == nil {
+			d.mu.Lock()
+			d.profiles = ps
+			d.mu.Unlock()
+		}
+		return nil
+	}); err != nil {
 		return err
-	}
-	if ps, perr := dev.Profiles(); perr == nil {
-		d.mu.Lock()
-		d.profiles = ps
-		d.mu.Unlock()
 	}
 	d.trayUpdate()
 	return nil

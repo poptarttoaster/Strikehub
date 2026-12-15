@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -46,24 +47,65 @@ func SocketPath() string {
 	return filepath.Join(home, ".config", "strikehub", "strikehub.sock")
 }
 
+// ErrAlreadyRunning is returned by Serve when the socket path is held by a
+// live daemon. Callers should exit quietly rather than treat it as a failure.
+var ErrAlreadyRunning = errors.New("API socket is held by a live StrikeHub daemon")
+
+// ProbeAlive reports whether a live API server answers a Ping on socket.
+// It is used to tell "another daemon is running" apart from "a stale socket
+// file was left behind by a crash": only the latter may be removed and
+// rebound. Short timeouts keep daemon startup snappy.
+func ProbeAlive(socket string) bool {
+	conn, err := net.DialTimeout("unix", socket, 400*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	_ = conn.SetWriteDeadline(time.Now().Add(400 * time.Millisecond))
+	_, err = conn.Write([]byte("POST /Ping HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+	if err != nil {
+		return false
+	}
+	buf := make([]byte, 512)
+	_ = conn.SetReadDeadline(time.Now().Add(600 * time.Millisecond))
+	n, _ := conn.Read(buf)
+	return bytes.Contains(buf[:n], []byte(`"ok": true`))
+}
+
 // Serve starts the API server on a Unix socket. It returns the server and a
 // shutdown function that stops it and removes the socket file.
+//
+// Single-instance handling: if the path is already in use the socket is
+// probed first. A live daemon answers → ErrAlreadyRunning (we never steal a
+// socket from a running instance). A dead one left a stale file → it is
+// removed and the bind retried once.
 func Serve(socketPath string, h Handler) (*http.Server, func(), error) {
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0o755); err != nil {
 		return nil, nil, err
 	}
-	// Remove a stale socket from a previous run.
-	if err := os.Remove(socketPath); err != nil && !os.IsNotExist(err) {
-		return nil, nil, err
-	}
 	ln, err := net.Listen("unix", socketPath)
 	if err != nil {
-		return nil, nil, err
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			return nil, nil, err
+		}
+		if ProbeAlive(socketPath) {
+			return nil, nil, ErrAlreadyRunning
+		}
+		// Stale socket file from a previous run that died without cleanup.
+		if rerr := os.Remove(socketPath); rerr != nil && !os.IsNotExist(rerr) {
+			return nil, nil, rerr
+		}
+		if ln, err = net.Listen("unix", socketPath); err != nil {
+			return nil, nil, err
+		}
 	}
 	if err := os.Chmod(socketPath, 0o600); err != nil {
 		ln.Close()
 		return nil, nil, err
 	}
+	// Remember the inode we bound so shutdown only removes our own socket
+	// file, never a replacement another process may have created meanwhile.
+	ourInode := inodeOf(socketPath)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -74,9 +116,17 @@ func Serve(socketPath string, h Handler) (*http.Server, func(), error) {
 		}
 		var params json.RawMessage
 		if r.Body != nil {
-			body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			// Read one byte beyond the limit so an oversized body is
+			// reported as oversized instead of being silently truncated
+			// into a confusing "not valid JSON" parse error.
+			const maxBodyBytes = 1 << 20
+			body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 			if err != nil {
 				writeJSON(w, response{OK: false, Error: "read body: " + err.Error()})
+				return
+			}
+			if len(body) > maxBodyBytes {
+				writeJSON(w, response{OK: false, Error: fmt.Sprintf("request body too large (max %d bytes)", maxBodyBytes)})
 				return
 			}
 			if trimmed := bytes.TrimSpace(body); len(trimmed) > 0 {
@@ -106,9 +156,24 @@ func Serve(socketPath string, h Handler) (*http.Server, func(), error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		srv.Shutdown(ctx)
-		os.Remove(socketPath)
+		if cur := inodeOf(socketPath); cur != 0 && cur == ourInode {
+			os.Remove(socketPath)
+		}
 	}
 	return srv, shutdown, nil
+}
+
+// inodeOf returns the inode of path (0 when stat fails), used to verify that
+// the socket file still belongs to us before removing it at shutdown.
+func inodeOf(path string) uint64 {
+	st, err := os.Lstat(path)
+	if err != nil {
+		return 0
+	}
+	if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+		return sys.Ino
+	}
+	return 0
 }
 
 func validMethod(m string) bool {
