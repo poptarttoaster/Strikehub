@@ -322,6 +322,9 @@ func dumpWide(o fyne.CanvasObject, depth int) {
 // shows itself straight away. With zero windows the Fyne main loop simply
 // waits, so the process idles in the tray.
 func Run() error {
+	// Keep an installed desktop-entry icon in sync with this build before the
+	// window can appear in the task bar (see desktopicon.go).
+	refreshDesktopIcon()
 	a := &App{
 		client: api.NewClient(""),
 		done:   make(chan struct{}),
