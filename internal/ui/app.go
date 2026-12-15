@@ -1,0 +1,655 @@
+// Package ui renders the StrikeHub control panel with Fyne. The GUI never
+// talks to the mouse directly: every read and write goes through the
+// StrikeHub daemon over its Unix-domain JSON API, so the daemon stays the
+// single owner of device state and the tray keeps working when this window
+// is closed.
+package ui
+
+import (
+	"os"
+	_ "embed"
+	"fmt"
+	"image"
+	"image/color"
+	"strings"
+	"sync"
+	"time"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/app"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
+
+	"strikehub/internal/api"
+)
+
+//go:embed superstrike.svg
+var superstrikeSVG []byte
+
+//go:embed icon.svg
+var iconSVG []byte
+
+var (
+	mouseRes = fyne.NewStaticResource("superstrike.svg", superstrikeSVG)
+	iconRes  = fyne.NewStaticResource("icon.svg", iconSVG)
+)
+
+const (
+	guiVersion = "1.0.0"
+
+	// dpiMin/dpiMax/dpiStep are the verified live sensor range of this
+	// device (100..44000 in steps of 200).
+	dpiMin        = 100
+	dpiMax        = 44000
+	dpiStep       = 200
+	refreshPeriod = 2 * time.Second
+	debounceDelay = 350 * time.Millisecond
+)
+
+// defaultRates is used when the device does not report its supported list.
+var defaultRates = []int{125, 250, 500, 1000, 2000, 4000, 8000}
+
+// ---------------------------------------------------------------------------
+// State mirrors — the JSON shapes served by the daemon API. They deliberately
+// duplicate the daemon's view types so the GUI stays a thin client.
+// ---------------------------------------------------------------------------
+
+type deviceView struct {
+	Name     string `json:"name"`
+	Firmware string `json:"firmware"`
+}
+
+type batteryView struct {
+	Percent   int  `json:"percent"`
+	Charging  bool `json:"charging"`
+	Available bool `json:"available"`
+}
+
+type profileView struct {
+	Slot    int    `json:"slot"`
+	Sector  int    `json:"sector"`
+	Enabled bool   `json:"enabled"`
+	Name    string `json:"name"`
+	DPIX    int    `json:"dpiX"`
+	DPIY    int    `json:"dpiY"`
+	RateHz  int    `json:"rateHz"`
+}
+
+type liveView struct {
+	DPI           int   `json:"dpi"`
+	RateHz        int   `json:"rateHz"`
+	RateSupported []int `json:"rateSupported"`
+}
+
+type analogSetView struct {
+	Actuation int  `json:"actuation"`
+	Rapid     int  `json:"rapid"`
+	RapidOff  bool `json:"rapidOff"`
+	Haptics   int  `json:"haptics"`
+}
+
+type analogView struct {
+	Caps struct {
+		Buttons         int `json:"buttons"`
+		MaxActuation    int `json:"maxActuation"`
+		MaxRapidTrigger int `json:"maxRapidTrigger"`
+		MaxHaptics      int `json:"maxHaptics"`
+	} `json:"caps"`
+	L analogSetView `json:"L"`
+	R analogSetView `json:"R"`
+}
+
+type softwareState struct {
+	DPIX    int           `json:"dpiX"`
+	DPIY    int           `json:"dpiY"`
+	RateHz  int           `json:"rateHz"`
+	WiredHz int           `json:"wiredHz,omitempty"`
+	AnalogL analogSetView `json:"analogL"`
+	AnalogR analogSetView `json:"analogR"`
+}
+
+type softwareProfileView struct {
+	Name     string        `json:"name"`
+	Active   bool          `json:"active"`
+	Software softwareState `json:"software"`
+}
+
+type lockView struct {
+	Enabled bool `json:"enabled"`
+	Slot    int  `json:"slot"`
+}
+
+type buttonView struct {
+	Index int    `json:"index"`
+	Kind  string `json:"kind"`
+	Code  int    `json:"code"`
+	Mods  int    `json:"mods"`
+	Text  string `json:"text"`
+}
+
+type stateSnapshot struct {
+	Connected        bool                  `json:"connected"`
+	Device           *deviceView           `json:"device,omitempty"`
+	Battery          *batteryView          `json:"battery,omitempty"`
+	Mode             int                   `json:"mode"`
+	ModeName         string                `json:"modeName"`
+	ActiveSlot       int                   `json:"activeSlot"`
+	ActiveSector     int                   `json:"activeSector"`
+	DefaultSlot      int                   `json:"defaultSlot"`
+	Locked           lockView              `json:"locked"`
+	SoftwareProfiles []softwareProfileView `json:"softwareProfiles"`
+	Profiles         []profileView         `json:"profiles"`
+	Live             *liveView             `json:"live,omitempty"`
+	Analog           *analogView           `json:"analog,omitempty"`
+	Software         softwareState         `json:"software"`
+	LastError        string                `json:"lastError,omitempty"`
+	Warning          string                `json:"warning,omitempty"`
+	Autostart        bool                  `json:"autostart"`
+	Tray             bool                  `json:"tray"`
+	UptimeSec        int64                 `json:"uptimeSec"`
+}
+
+// ---------------------------------------------------------------------------
+// App
+// ---------------------------------------------------------------------------
+
+type App struct {
+	fyneApp fyne.App
+	win     fyne.Window
+	client  *api.Client
+	done    chan struct{}
+
+	snapMu sync.Mutex
+	snap   stateSnapshot
+
+	tabs     *container.AppTabs
+	updaters []func(stateSnapshot)
+
+	// syncMu guards syncing/editUntil: while syncing > 0 the programmatic
+	// control updates must not fire OnChanged handlers; editUntil suppresses
+	// snapshot churn for a short window after the user last touched a control.
+	syncMu    sync.Mutex
+	syncing   int
+	editUntil time.Time
+
+	// global status banner
+	banner *widget.Label
+
+	// dashboard
+	connDot    *canvas.Circle
+	dName      *widget.Label
+	dFw        *widget.Label
+	batt       *batteryGauge
+	dBattPct   *widget.Label
+	dBattTxt   *widget.Label
+	modeSel    *widget.Select
+	profVal    *canvas.Text
+	dpiXTile   *canvas.Text
+	dpiYTile   *canvas.Text
+	rateTile   *canvas.Text
+	dpiHint    *widget.Label
+	dpiXSlider *widget.Slider
+	dpiXLabel  *canvas.Text
+	dpiYSlider *widget.Slider
+	dpiYLabel  *canvas.Text
+	rateSel    *widget.Select
+	rateHint   *widget.Label
+	dpiDeb     *debouncer
+
+	// profiles
+	onboardBox *fyne.Container
+	onboardSig string
+	lockCard   *widget.Card
+	lockCheck  *widget.Check
+	lockSlot   *widget.Select
+	softBox    *fyne.Container
+	softSig    string
+	softStatus *widget.Label
+
+	// buttons
+	anaBox  *fyne.Container
+	anaHint *widget.Label
+	anaL    *analogCtrls
+	anaR    *analogCtrls
+	anaDe   [2]*debouncer
+	assignBox  *fyne.Container
+	assignHint *widget.Label
+	buttons    []buttonView
+	assignSlot int
+	focusedAssign int
+
+	// settings
+	hitsEntry   *widget.Entry
+	hitsOut     *widget.Label
+	backupBox   *fyne.Container
+	backupSig   string
+	backupStat  *widget.Label
+	autoCheck   *widget.Check
+	infoSocket  *widget.Label
+	infoUptime  *widget.Label
+	infoTray    *widget.Label
+	infoVersion *widget.Label
+}
+
+// analogCtrls holds the per-side analog widgets plus their debouncer state.
+type analogCtrls struct {
+	side      int
+	actSlider *widget.Slider
+	actVal    *canvas.Text
+	rtCheck   *widget.Check
+	rtSlider  *widget.Slider
+	rtVal     *canvas.Text
+	hapSlider *widget.Slider
+	hapVal    *canvas.Text
+}
+
+// wrapText makes a label wrap onto multiple lines so long help strings do
+// not inflate the window's minimum width.
+func wrapText(l *widget.Label) *widget.Label {
+	l.Wrapping = fyne.TextWrapWord
+	return l
+}
+
+// dumpWide prints every object in the tree whose minimum width is large;
+// only used by the STRIKEHUB_DEBUG path.
+func dumpWide(o fyne.CanvasObject, depth int) {
+	m := o.MinSize()
+	if m.Width > 150 {
+		fmt.Printf("DEBUG wide %T min=%v depth=%d\n", o, m, depth)
+	}
+	if c, ok := o.(*fyne.Container); ok {
+		for _, ch := range c.Objects {
+			dumpWide(ch, depth+1)
+		}
+	}
+	if at, ok := o.(*container.AppTabs); ok {
+		for _, ti := range at.Items {
+			dumpWide(ti.Content, depth+1)
+		}
+	}
+}
+
+// Run builds and shows the window. It blocks until the window closes.
+func Run() error {
+	a := &App{
+		client: api.NewClient(""),
+		done:   make(chan struct{}),
+	}
+	a.fyneApp = app.NewWithID("local.strikehub.gui")
+	a.fyneApp.Settings().SetTheme(accentTheme{})
+	a.win = a.fyneApp.NewWindow("StrikeHub")
+	a.win.SetIcon(iconRes)
+	a.win.Resize(fyne.NewSize(900, 600))
+
+	a.tabs = container.NewAppTabs(
+		container.NewTabItemWithIcon("Dashboard", theme.HomeIcon(), a.buildDashboard()),
+		container.NewTabItemWithIcon("Profiles", theme.StorageIcon(), a.buildProfiles()),
+		container.NewTabItemWithIcon("Buttons", theme.GridIcon(), a.buildButtons()),
+		container.NewTabItemWithIcon("Haptics", theme.MediaPlayIcon(), a.buildHaptics()),
+		container.NewTabItemWithIcon("Settings", theme.SettingsIcon(), a.buildSettings()),
+	)
+	a.tabs.OnChanged = func(ti *container.TabItem) { a.onTabSelected(ti) }
+	a.tabs.SetTabLocation(container.TabLocationLeading)
+
+	a.win.SetContent(container.NewBorder(nil, a.buildBanner(), nil, nil, a.tabs))
+	a.win.SetOnClosed(func() { close(a.done) })
+	a.startRefresh()
+	if os.Getenv("STRIKEHUB_DEBUG") != "" {
+		go func() {
+			time.Sleep(1500 * time.Millisecond)
+			fmt.Printf("DEBUG content=%v tabs=%v\n", a.win.Content().MinSize(), a.tabs.MinSize())
+			for _, ti := range a.tabs.Items {
+				fmt.Printf("DEBUG tab %s visible=%v min=%v\n", ti.Text, ti.Content.Visible(), ti.Content.MinSize())
+			}
+			dumpWide(a.win.Content(), 0)
+		}()
+	}
+	a.win.ShowAndRun()
+	return nil
+}
+
+func (a *App) onTabSelected(ti *container.TabItem) {
+	switch ti.Text {
+	case "Profiles":
+		a.refresh()
+	case "Buttons":
+		a.loadAssignments()
+	case "Settings":
+		a.loadBackups()
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Daemon communication
+// ---------------------------------------------------------------------------
+
+func (a *App) startRefresh() {
+	go func() {
+		t := time.NewTicker(refreshPeriod)
+		defer t.Stop()
+		a.refreshOnce()
+		for {
+			select {
+			case <-a.done:
+				return
+			case <-t.C:
+				a.refreshOnce()
+			}
+		}
+	}()
+}
+
+func (a *App) refresh() { go a.refreshOnce() }
+
+func (a *App) refreshOnce() {
+	var s stateSnapshot
+	if err := a.client.Call("GetState", nil, &s); err != nil {
+		fyne.Do(func() {
+			a.banner.SetText("✖ StrikeHub daemon not reachable (" + err.Error() + ") — start it with: strikehubd")
+		})
+		return
+	}
+	fyne.Do(func() { a.applySnapshot(&s) })
+}
+
+// mutate calls a daemon method that returns a fresh Snapshot.
+func (a *App) mutate(method string, params any) {
+	go func() {
+		var s stateSnapshot
+		err := a.client.Call(method, params, &s)
+		fyne.Do(func() {
+			if err != nil {
+				a.showError(err)
+				return
+			}
+			a.applySnapshot(&s)
+		})
+	}()
+}
+
+// query calls a daemon method with a custom result type; onResult runs on the
+// UI thread after success.
+func (a *App) query(method string, params any, out any, onResult func()) {
+	go func() {
+		err := a.client.Call(method, params, out)
+		fyne.Do(func() {
+			if err != nil {
+				a.showError(err)
+				return
+			}
+			if onResult != nil {
+				onResult()
+			}
+		})
+	}()
+}
+
+func (a *App) showError(err error) {
+	dialog.ShowError(err, a.win)
+}
+
+func (a *App) applySnapshot(s *stateSnapshot) {
+	a.snapMu.Lock()
+	a.snap = *s
+	a.snapMu.Unlock()
+	for _, u := range a.updaters {
+		u(*s)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Feedback suppression
+// ---------------------------------------------------------------------------
+
+func (a *App) userTouch() {
+	a.syncMu.Lock()
+	a.editUntil = time.Now().Add(2500 * time.Millisecond)
+	a.syncMu.Unlock()
+}
+
+func (a *App) recentEdit() bool {
+	a.syncMu.Lock()
+	defer a.syncMu.Unlock()
+	return time.Now().Before(a.editUntil)
+}
+
+func (a *App) syncingActive() bool {
+	a.syncMu.Lock()
+	n := a.syncing
+	a.syncMu.Unlock()
+	return n > 0
+}
+
+// withSync runs fn with the sync guard raised so control callbacks ignore the
+// resulting OnChanged noise.
+func (a *App) withSync(fn func()) {
+	a.syncMu.Lock()
+	a.syncing++
+	a.syncMu.Unlock()
+	fn()
+	a.syncMu.Lock()
+	a.syncing--
+	a.syncMu.Unlock()
+}
+
+// ---------------------------------------------------------------------------
+// Debouncer
+// ---------------------------------------------------------------------------
+
+type debouncer struct {
+	mu    sync.Mutex
+	timer *time.Timer
+	delay time.Duration
+}
+
+func newDebouncer(d time.Duration) *debouncer {
+	return &debouncer{delay: d}
+}
+
+// triggerWith schedules f after the debounce delay, replacing any pending
+// call. The closure is built on the caller's (UI) thread so it can safely
+// read widget state.
+func (b *debouncer) triggerWith(f func()) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+	b.timer = time.AfterFunc(b.delay, f)
+}
+
+// ---------------------------------------------------------------------------
+// Small UI helpers (visual language shared with the dashboard tiles)
+// ---------------------------------------------------------------------------
+
+func setText(t *canvas.Text, s string) {
+	t.Text = s
+	t.Refresh()
+}
+
+func caption(s string) *widget.Label {
+	l := widget.NewLabel(s)
+	l.TextStyle = fyne.TextStyle{Bold: true}
+	return l
+}
+
+// metricTile builds a card showing a small caption above a large accent
+// value, with an optional italic hint line below.
+func metricTile(captionText, hint string) (*fyne.Container, *canvas.Text) {
+	cap := canvas.NewText(strings.ToUpper(captionText), rgb(textMuted))
+	cap.TextSize = 10
+	cap.TextStyle = fyne.TextStyle{Bold: true}
+	val := canvas.NewText("—", rgb(accent))
+	val.TextSize = 26
+	val.TextStyle = fyne.TextStyle{Bold: true}
+	items := []fyne.CanvasObject{cap, val}
+	if hint != "" {
+		h := canvas.NewText(hint, rgb(textFaint))
+		h.TextSize = 10
+		h.TextStyle = fyne.TextStyle{Italic: true}
+		items = append(items, h)
+	}
+	body := container.NewPadded(container.NewVBox(items...))
+	return container.NewStack(tileBG(), body), val
+}
+
+// tileBG is a flat rounded panel surface behind tiles and sections.
+func tileBG() *canvas.Rectangle {
+	r := canvas.NewRectangle(rgb(panelFill))
+	r.StrokeColor = rgb(panelEdge)
+	r.StrokeWidth = 1
+	r.CornerRadius = 8
+	return r
+}
+
+// panel wraps a titled section in a flat card surface, G HUB-style: small
+// uppercase gray heading above the body.
+func panel(title, sub string, body fyne.CanvasObject) fyne.CanvasObject {
+	var inner []fyne.CanvasObject
+	if title != "" {
+		t := canvas.NewText(strings.ToUpper(title), rgb(textMuted))
+		t.TextSize = 11
+		t.TextStyle = fyne.TextStyle{Bold: true}
+		inner = append(inner, t)
+	}
+	if sub != "" {
+		s := widget.NewLabel(sub)
+		s.TextStyle = fyne.TextStyle{Italic: true}
+		s.Truncation = fyne.TextTruncateEllipsis
+		inner = append(inner, s)
+	}
+	inner = append(inner, body)
+	return container.NewStack(tileBG(), container.NewPadded(container.NewVBox(inner...)))
+}
+
+// layoutGap is a fixed-size transparent spacer.
+func layoutGap(px float32) fyne.CanvasObject {
+	return container.NewGridWrap(fyne.NewSize(px, px), canvas.NewRectangle(color.Transparent))
+}
+
+// numEntry is a small entry pre-filled with an integer.
+func numEntry(v int) *widget.Entry {
+	e := widget.NewEntry()
+	e.SetText(fmt.Sprintf("%d", v))
+	return e
+}
+
+func entryInt(e *widget.Entry, fallback int) int {
+	v := 0
+	if _, err := fmt.Sscanf(strings.TrimSpace(e.Text), "%d", &v); err != nil || v == 0 {
+		return fallback
+	}
+	return v
+}
+
+// ---------------------------------------------------------------------------
+// Absolute layout + hotspots (interactive device illustration)
+// ---------------------------------------------------------------------------
+
+type absLayout struct{ rects []image.Rectangle }
+
+func (l *absLayout) Layout(objs []fyne.CanvasObject, _ fyne.Size) {
+	for i, o := range objs {
+		if i < len(l.rects) {
+			r := l.rects[i]
+			o.Move(fyne.NewPos(float32(r.Min.X), float32(r.Min.Y)))
+			o.Resize(fyne.NewSize(float32(r.Dx()), float32(r.Dy())))
+		}
+	}
+}
+
+func (l *absLayout) MinSize(objs []fyne.CanvasObject) fyne.Size {
+	var w, h float32
+	for i := range objs {
+		if i < len(l.rects) {
+			r := l.rects[i]
+			if float32(r.Dx()) > w {
+				w = float32(r.Dx())
+			}
+			if float32(r.Dy()) > h {
+				h = float32(r.Dy())
+			}
+		}
+	}
+	return fyne.NewSize(w, h)
+}
+
+// hotspot is an invisible, hover-highlighting tap target layered over the
+// device illustration.
+type hotspot struct {
+	widget.BaseWidget
+	hint  string
+	onTap func()
+	rect  *canvas.Rectangle
+}
+
+func newHotspot(hint string, onTap func()) *hotspot {
+	h := &hotspot{hint: hint, onTap: onTap}
+	h.ExtendBaseWidget(h)
+	h.rect = canvas.NewRectangle(color.NRGBA{0x5B, 0xC0, 0xFF, 0x00})
+	h.rect.CornerRadius = 10
+	return h
+}
+
+func (h *hotspot) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(h.rect)
+}
+
+func (h *hotspot) Tapped(*fyne.PointEvent) {
+	if h.onTap != nil {
+		h.onTap()
+	}
+}
+
+func (h *hotspot) TappedSecondary(*fyne.PointEvent) {}
+
+func (h *hotspot) Hovered(entered bool) {
+	if entered {
+		h.rect.FillColor = color.NRGBA{0x5B, 0xC0, 0xFF, 0x26}
+	} else {
+		h.rect.FillColor = color.NRGBA{0x5B, 0xC0, 0xFF, 0x00}
+	}
+	h.rect.Refresh()
+}
+
+// ---------------------------------------------------------------------------
+// Status banner
+// ---------------------------------------------------------------------------
+
+func (a *App) buildBanner() fyne.CanvasObject {
+	a.banner = widget.NewLabel("Starting…")
+	a.banner.Wrapping = fyne.TextWrapWord
+	a.banner.TextStyle = fyne.TextStyle{Monospace: true}
+	bg := tileBG()
+	return container.NewVBox(widget.NewSeparator(), container.NewStack(bg, container.NewPadded(a.banner)))
+}
+
+func (a *App) updateBanner(s stateSnapshot) {
+	switch {
+	case !s.Connected:
+		a.banner.SetText("⚠ Mouse not connected — changes are stored and will apply on connect.")
+	case s.Warning != "":
+		a.banner.SetText("⚠ " + s.Warning)
+	case s.LastError != "":
+		a.banner.SetText("✖ " + s.LastError)
+	default:
+		tray := "tray off"
+		if s.Tray {
+			tray = "tray active"
+		}
+		a.banner.SetText(fmt.Sprintf("● Connected · %s · daemon up %s", tray, humanDuration(s.UptimeSec)))
+	}
+}
+
+func humanDuration(sec int64) string {
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+	if sec < 3600 {
+		return fmt.Sprintf("%dm", sec/60)
+	}
+	return fmt.Sprintf("%dh%dm", sec/3600, (sec%3600)/60)
+}

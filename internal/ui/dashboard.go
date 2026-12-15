@@ -1,0 +1,390 @@
+package ui
+
+import (
+	"fmt"
+	"image"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/widget"
+)
+
+// illustration display size keeps the 480:760 viewBox aspect.
+const (
+	artW = 190.0
+	artH = 301.0
+)
+
+func (a *App) buildDashboard() fyne.CanvasObject {
+	a.updaters = append(a.updaters, a.updateDashboard)
+
+	// --- header: status dot, title, device, firmware ---
+	a.connDot = canvas.NewCircle(rgb(0xE5484D))
+	dot := container.NewGridWrap(fyne.NewSize(13, 13), a.connDot)
+
+	title := canvas.NewText("PRO X 2  SUPERSTRIKE", rgb(textMain))
+	title.TextSize = 22
+	title.TextStyle = fyne.TextStyle{Bold: true}
+	subtitle := canvas.NewText("StrikeHub · daemon-managed", rgb(accent))
+	subtitle.TextSize = 12
+	subtitle.TextStyle = fyne.TextStyle{Italic: true}
+
+	a.dName = widget.NewLabelWithStyle("—", fyne.TextAlignTrailing, fyne.TextStyle{Bold: true})
+	a.dFw = widget.NewLabelWithStyle("—", fyne.TextAlignTrailing, fyne.TextStyle{})
+
+	header := container.NewVBox(
+		container.NewBorder(nil, nil,
+			container.NewHBox(dot, layoutGap(8), container.NewVBox(title, subtitle)),
+			container.NewVBox(a.dName, a.dFw)),
+	)
+
+	// --- mode + active profile row ---
+	modeOpts := []string{"Onboard — settings live on the mouse", "Software — settings managed by StrikeHub"}
+	a.modeSel = widget.NewSelect(modeOpts, func(sel string) {
+		if a.syncingActive() {
+			return
+		}
+		a.userTouch()
+		mode := 1 // onboard
+		if a.modeSel.SelectedIndex() == 1 {
+			mode = 2
+		}
+		a.mutate("SetMode", map[string]any{"mode": mode})
+	})
+	profTile, profVal := metricTile("Active profile", "")
+	a.profVal = profVal
+
+	// --- battery ---
+	a.batt = newBatteryGauge()
+	battCap := canvas.NewText("BATTERY", rgb(textMuted))
+	battCap.TextSize = 10
+	battCap.TextStyle = fyne.TextStyle{Bold: true}
+	a.dBattPct = widget.NewLabelWithStyle("—", fyne.TextAlignCenter, fyne.TextStyle{Bold: true})
+	a.dBattTxt = widget.NewLabelWithStyle("—", fyne.TextAlignCenter, fyne.TextStyle{})
+	battInner := container.NewBorder(nil, nil, nil, nil,
+		container.NewVBox(battCap, layoutGap(2), a.batt, layoutGap(2), a.dBattPct, a.dBattTxt))
+	battTile := container.NewStack(tileBG(), container.NewPadded(battInner))
+
+	// --- DPI sliders ---
+	a.dpiXSlider = widget.NewSlider(dpiMin, dpiMax)
+	a.dpiXSlider.Step = dpiStep
+	a.dpiXSlider.SetValue(800)
+	a.dpiXLabel = canvas.NewText("800", rgb(0xF2F4F8))
+	a.dpiXLabel.TextSize = 16
+	a.dpiXSlider.OnChanged = func(v float64) {
+		if a.syncingActive() {
+			return
+		}
+		a.userTouch()
+		setText(a.dpiXLabel, fmt.Sprintf("%d", int(v)))
+		a.scheduleDPI()
+	}
+	a.dpiYSlider = widget.NewSlider(dpiMin, dpiMax)
+	a.dpiYSlider.Step = dpiStep
+	a.dpiYSlider.SetValue(800)
+	a.dpiYLabel = canvas.NewText("800", rgb(0xF2F4F8))
+	a.dpiYLabel.TextSize = 16
+	a.dpiYSlider.OnChanged = func(v float64) {
+		if a.syncingActive() {
+			return
+		}
+		a.userTouch()
+		setText(a.dpiYLabel, fmt.Sprintf("%d", int(v)))
+		a.scheduleDPI()
+	}
+	a.dpiDeb = newDebouncer(debounceDelay)
+
+	a.dpiHint = wrapText(widget.NewLabel("Loading…"))
+	a.dpiHint.TextStyle = fyne.TextStyle{Italic: true}
+
+	dpiCard := panel("DPI", "", container.NewVBox(
+		container.NewBorder(nil, nil, widget.NewLabel("X"), nil,
+			container.NewVBox(a.dpiXSlider, a.dpiXLabel)),
+		container.NewBorder(nil, nil, widget.NewLabel("Y"), nil,
+			container.NewVBox(a.dpiYSlider, a.dpiYLabel)),
+		a.dpiHint,
+	))
+
+	// --- polling rate ---
+	a.rateSel = widget.NewSelect(nil, func(sel string) {
+		if a.syncingActive() {
+			return
+		}
+		a.userTouch()
+		i := a.rateSel.SelectedIndex()
+		if i < 0 {
+			return
+		}
+		rates := a.currentRateOptions()
+		if i >= len(rates) {
+			return
+		}
+		a.mutate("SetRate", map[string]any{"hz": rates[i]})
+	})
+	a.rateHint = wrapText(widget.NewLabel("—"))
+	a.rateHint.TextStyle = fyne.TextStyle{Italic: true}
+	rateCard := panel("Polling rate", "", container.NewVBox(a.rateSel, a.rateHint))
+
+	dpiTile, dpiXText := metricTile("DPI", "")
+	a.dpiXTile = canvas.NewText("—", rgb(accent))
+	a.dpiXTile.TextSize = 15
+	a.dpiXTile.TextStyle = fyne.TextStyle{Bold: true}
+	a.dpiYTile = canvas.NewText("—", rgb(accent))
+	a.dpiYTile.TextSize = 15
+	a.dpiYTile.TextStyle = fyne.TextStyle{Bold: true}
+	dpiBox := dpiTile.Objects[1].(*fyne.Container).Objects[0].(*fyne.Container)
+	dpiBox.Objects = []fyne.CanvasObject{
+		dpiBox.Objects[0],
+		container.NewHBox(a.dpiXTile, canvas.NewText(" × ", rgb(textFaint)), a.dpiYTile),
+	}
+	_ = dpiXText
+	dpiBox.Refresh()
+
+	rateTile, _ := metricTile("Polling", "")
+	a.rateTile = canvas.NewText("—", rgb(accent))
+	a.rateTile.TextSize = 20
+	a.rateTile.TextStyle = fyne.TextStyle{Bold: true}
+	rateBox := rateTile.Objects[1].(*fyne.Container).Objects[0].(*fyne.Container)
+	rateBox.Objects = []fyne.CanvasObject{rateBox.Objects[0], a.rateTile}
+	rateBox.Refresh()
+
+	tiles := container.NewGridWithColumns(2, profTile, dpiTile, rateTile, battTile)
+
+	// --- illustration with hotspots ---
+	art := a.buildIllustration()
+	hint := wrapText(widget.NewLabelWithStyle(
+		"Click a part of the mouse to jump to its settings.",
+		fyne.TextAlignCenter, fyne.TextStyle{Italic: true}))
+
+	left := container.NewVBox(art, hint)
+	right := container.NewVBox(
+		container.NewBorder(nil, nil, caption("Mode"), nil, a.modeSel),
+		tiles,
+		container.NewGridWithColumns(2, dpiCard, rateCard),
+	)
+
+	return container.NewPadded(container.NewVBox(
+		header,
+		container.NewGridWithColumns(2, left, right),
+	))
+}
+
+// scheduleDPI fires a debounced SetDPI with the current slider values.
+func (a *App) scheduleDPI() {
+	x := int(a.dpiXSlider.Value)
+	y := int(a.dpiYSlider.Value)
+	a.dpiDeb.triggerWith(func() {
+		a.mutate("SetDPI", map[string]any{"dpiX": x, "dpiY": y})
+	})
+}
+
+func (a *App) currentRateOptions() []int {
+	a.snapMu.Lock()
+	s := a.snap
+	a.snapMu.Unlock()
+	if s.Live != nil && len(s.Live.RateSupported) > 0 {
+		return s.Live.RateSupported
+	}
+	return defaultRates
+}
+
+// buildIllustration renders the device artwork with invisible tap hotspots
+// over the clickable regions.
+func (a *App) buildIllustration() fyne.CanvasObject {
+	art := canvas.NewImageFromResource(mouseRes)
+	art.FillMode = canvas.ImageFillContain
+	art.Resize(fyne.NewSize(artW, artH))
+
+	// frac maps viewBox coordinates (480x760) to display pixels.
+	frac := func(x0, y0, x1, y1 float64) image.Rectangle {
+		return image.Rectangle{
+			Min: image.Pt(int(x0/480*artW), int(y0/760*artH)),
+			Max: image.Pt(int(x1/480*artW), int(y1/760*artH)),
+		}
+	}
+	zones := []struct {
+		hint string
+		r    image.Rectangle
+		tap  func()
+	}{
+		{"Left click", frac(100, 44, 236, 300), func() { a.focusAnalog(0) }},
+		{"Right click", frac(244, 44, 380, 300), func() { a.focusAnalog(1) }},
+		{"Scroll wheel", frac(212, 136, 268, 242), func() { a.focusWheel() }},
+		{"Back button", frac(94, 360, 170, 600), func() { a.focusAssign(3) }},
+		{"Forward button", frac(310, 360, 386, 600), func() { a.focusAssign(4) }},
+		{"Sensor / DPI", frac(168, 430, 312, 580), func() { a.focusDPI() }},
+	}
+	objs := []fyne.CanvasObject{art}
+	rects := []image.Rectangle{{Max: image.Pt(int(artW), int(artH))}}
+	for _, z := range zones {
+		objs = append(objs, newHotspot(z.hint, z.tap))
+		rects = append(rects, z.r)
+	}
+	c := container.New(&absLayout{rects}, objs...)
+	c.Resize(fyne.NewSize(artW, artH))
+	return c
+}
+
+// focus helpers invoked by the illustration hotspots.
+func (a *App) focusAnalog(side int) {
+	a.tabs.SelectIndex(3) // Haptics
+	name := "LEFT CLICK"
+	if side == 1 {
+		name = "RIGHT CLICK"
+	}
+	a.anaHint.SetText("Adjusting " + name + " — actuation, rapid trigger and haptics below.")
+}
+
+func (a *App) focusWheel() {
+	a.tabs.SelectIndex(2) // Buttons
+	a.assignHint.SetText("Scroll wheel — assign its click below. Wheel tilt is not exposed by this device's firmware.")
+}
+
+func (a *App) focusAssign(i int) {
+	a.tabs.SelectIndex(2) // Buttons
+	a.focusedAssign = i
+	a.assignHint.SetText("Assigning " + physicalButtonName(i) + " — pick a new action below.")
+	a.renderAssignRows()
+}
+
+func (a *App) focusDPI() {
+	a.tabs.SelectIndex(0)
+	a.dpiHint.SetText("Sensor zone — use the DPI sliders (independent X and Y).")
+	a.dpiHint.Refresh()
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot → widgets
+// ---------------------------------------------------------------------------
+
+func (a *App) updateDashboard(s stateSnapshot) {
+	a.updateBanner(s)
+
+	// connection dot
+	if s.Connected {
+		a.connDot.FillColor = rgb(0x3DDC84)
+	} else {
+		a.connDot.FillColor = rgb(0xE5484D)
+	}
+	a.connDot.Refresh()
+
+	// device identity
+	if s.Device != nil {
+		a.dName.SetText(s.Device.Name)
+		a.dFw.SetText("fw " + s.Device.Firmware)
+	} else {
+		a.dName.SetText("Logitech G PRO X2 SUPERSTRIKE")
+		a.dFw.SetText("—")
+	}
+
+	// battery
+	if s.Battery != nil && s.Battery.Available {
+		a.batt.set(s.Battery.Percent, s.Battery.Charging, true)
+		a.dBattPct.SetText(fmt.Sprintf("%d%%", s.Battery.Percent))
+		state := "on battery"
+		if s.Battery.Charging {
+			state = "charging"
+		}
+		a.dBattTxt.SetText(state)
+		a.dBattTxt.Show()
+	} else {
+		a.batt.set(0, false, false)
+		a.dBattPct.SetText("n/a")
+		a.dBattTxt.SetText("no battery data")
+	}
+
+	// mode select (daemon mode: 1=onboard, 2=software)
+	wantIdx := 0
+	if s.Mode == 2 {
+		wantIdx = 1
+	}
+	if a.modeSel.SelectedIndex() != wantIdx && !a.syncingActive() && !a.recentEdit() {
+		a.withSync(func() { a.modeSel.SetSelectedIndex(wantIdx) })
+	}
+
+	// active profile tile
+	profName := "—"
+	for _, p := range s.Profiles {
+		if p.Slot == s.ActiveSlot {
+			profName = p.Name
+			if profName == "" {
+				profName = fmt.Sprintf("Slot %d", p.Slot)
+			}
+			break
+		}
+	}
+	setText(a.profVal, profName)
+
+	// DPI target: onboard → active profile; software → stored software config.
+	var targetX, targetY, targetRate int
+	found := false
+	for _, p := range s.Profiles {
+		if p.Slot == s.ActiveSlot {
+			targetX, targetY, targetRate = p.DPIX, p.DPIY, p.RateHz
+			found = true
+			break
+		}
+	}
+	if s.Mode == 2 || !found {
+		targetX, targetY = s.Software.DPIX, s.Software.DPIY
+		if s.Mode == 2 {
+			targetRate = s.Software.RateHz
+		}
+	}
+	if targetX > 0 && !a.recentEdit() && !a.syncingActive() {
+		if int(a.dpiXSlider.Value) != targetX {
+			a.withSync(func() { a.dpiXSlider.SetValue(float64(targetX)) })
+		}
+		setText(a.dpiXLabel, fmt.Sprintf("%d", targetX))
+	}
+	if targetY > 0 && !a.recentEdit() && !a.syncingActive() {
+		if int(a.dpiYSlider.Value) != targetY {
+			a.withSync(func() { a.dpiYSlider.SetValue(float64(targetY)) })
+		}
+		setText(a.dpiYLabel, fmt.Sprintf("%d", targetY))
+	}
+	setText(a.dpiXTile, fmt.Sprintf("%d", targetX))
+	setText(a.dpiYTile, fmt.Sprintf("%d", targetY))
+
+	if s.Mode == 2 {
+		a.dpiHint.SetText("Software mode: applied live to the mouse and stored by StrikeHub.")
+	} else {
+		a.dpiHint.SetText("Onboard mode: edits write the active profile — they persist on the mouse.")
+	}
+
+	// polling rate select
+	rates := a.currentRateOptions()
+	opts := make([]string, len(rates))
+	for i, r := range rates {
+		opts[i] = fmt.Sprintf("%d Hz", r)
+	}
+	selStr := ""
+	if targetRate > 0 {
+		for i, r := range rates {
+			if r == targetRate {
+				selStr = opts[i]
+				break
+			}
+		}
+	}
+	if len(a.rateSel.Options) != len(opts) {
+		a.withSync(func() { a.rateSel.SetOptions(opts) })
+	}
+	if selStr != "" && a.rateSel.Selected != selStr && !a.recentEdit() && !a.syncingActive() {
+		a.withSync(func() { a.rateSel.SetSelected(selStr) })
+	}
+	setText(a.rateTile, rateText(targetRate))
+	supp := "125–8000 Hz"
+	if len(rates) > 0 {
+		supp = fmt.Sprintf("%d–%d Hz", rates[0], rates[len(rates)-1])
+	}
+	a.rateHint.SetText("Supported: " + supp + " · one rate applies to wired and wireless (split not firmware-verified).")
+}
+// rateText renders the polling-rate tile value.
+func rateText(hz int) string {
+	if hz <= 0 {
+		return "—"
+	}
+	return fmt.Sprintf("%d", hz)
+}

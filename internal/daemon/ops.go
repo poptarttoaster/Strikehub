@@ -90,6 +90,7 @@ type Snapshot struct {
 	Software         store.Software        `json:"software"`
 	LastError        string                `json:"lastError,omitempty"`
 	Warning          string                `json:"warning,omitempty"`
+	Autostart        bool                  `json:"autostart"`
 	Tray             bool                  `json:"tray"`
 	UptimeSec        int64                 `json:"uptimeSec"`
 }
@@ -110,6 +111,7 @@ func (d *Daemon) Snapshot() Snapshot {
 		SoftwareProfiles: d.softwareProfileViews(), // caller holds mu
 		Software:         d.cfg.Software,
 		LastError:        d.lastErr,
+		Autostart:        d.cfg.Autostart,
 		Tray:             d.trayOK,
 		UptimeSec:        int64(time.Since(d.started).Seconds()),
 	}

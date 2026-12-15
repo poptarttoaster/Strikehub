@@ -16,7 +16,14 @@ type accentTheme struct{}
 var _ fyne.Theme = accentTheme{}
 
 const (
-	accent = 0x5BC0FF // light "baby blue" accent, à la Logitech G HUB
+	accent = 0x00B8FC // Logitech G blue
+
+	// panel surfaces — neutral grays, G HUB-style flat panels
+	panelFill = 0x21242B
+	panelEdge = 0x2C3038
+	textMain  = 0xE8EAEE
+	textMuted = 0x8A9099
+	textFaint = 0x767C86
 )
 
 func rgb(hex uint32) color.NRGBA {
@@ -32,19 +39,19 @@ func (accentTheme) Color(name fyne.ThemeColorName, _ fyne.ThemeVariant) color.Co
 	case theme.ColorNameSelection:
 		return color.NRGBA{0x5B, 0xC0, 0xFF, 0x40}
 	case theme.ColorNameBackground:
-		return rgb(0x0D0E13)
+		return rgb(0x17181C)
 	case theme.ColorNameOverlayBackground, theme.ColorNameMenuBackground:
-		return rgb(0x14161D)
+		return rgb(0x1E2026)
 	case theme.ColorNameButton:
-		return rgb(0x1B1E27)
+		return rgb(0x262930)
 	case theme.ColorNameInputBackground:
-		return rgb(0x181A22)
+		return rgb(0x202329)
 	case theme.ColorNameInputBorder:
-		return rgb(0x2A2E3A)
+		return rgb(0x343841)
 	case theme.ColorNameForeground:
-		return rgb(0xE6E9F0)
+		return rgb(textMain)
 	case theme.ColorNamePlaceHolder, theme.ColorNameDisabled:
-		return rgb(0x6B7180)
+		return rgb(0x868C96)
 	case theme.ColorNameSeparator, theme.ColorNameShadow:
 		return color.NRGBA{0x00, 0x00, 0x00, 0x66}
 	}
@@ -59,9 +66,9 @@ func (accentTheme) Icon(n fyne.ThemeIconName) fyne.Resource {
 func (accentTheme) Size(name fyne.ThemeSizeName) float32 {
 	switch name {
 	case theme.SizeNamePadding:
-		return 6
+		return 4
 	case theme.SizeNameInnerPadding:
-		return 8
+		return 6
 	}
 	return theme.DefaultTheme().Size(name)
 }

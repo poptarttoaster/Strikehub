@@ -72,7 +72,7 @@ func batteryColor(level float32, charging bool) color.NRGBA {
 
 func (b *batteryGauge) CreateRenderer() fyne.WidgetRenderer {
 	body := canvas.NewRectangle(color.Transparent)
-	body.StrokeColor = rgb(0x3A3F4D)
+	body.StrokeColor = rgb(panelEdge)
 	body.StrokeWidth = 2
 	body.CornerRadius = 6
 	track := canvas.NewRectangle(color.NRGBA{0xFF, 0xFF, 0xFF, 0x12})
@@ -81,7 +81,7 @@ func (b *batteryGauge) CreateRenderer() fyne.WidgetRenderer {
 	fill.CornerRadius = 4
 	glow := canvas.NewRectangle(color.NRGBA{0xFF, 0xFF, 0xFF, 0x00})
 	glow.CornerRadius = 4
-	cap := canvas.NewRectangle(rgb(0x3A3F4D))
+	cap := canvas.NewRectangle(rgb(panelEdge))
 	cap.CornerRadius = 2
 	return &batteryRenderer{b: b, body: body, track: track, fill: fill, glow: glow, cap: cap}
 }
@@ -91,7 +91,7 @@ type batteryRenderer struct {
 	body, track, fill, glow, cap *canvas.Rectangle
 }
 
-func (r *batteryRenderer) MinSize() fyne.Size { return fyne.NewSize(220, 50) }
+func (r *batteryRenderer) MinSize() fyne.Size { return fyne.NewSize(64, 16) }
 
 func (r *batteryRenderer) Objects() []fyne.CanvasObject {
 	return []fyne.CanvasObject{r.track, r.body, r.fill, r.glow, r.cap}
