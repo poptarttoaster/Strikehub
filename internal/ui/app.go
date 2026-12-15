@@ -385,21 +385,75 @@ func Run() error {
 // Tray-first window control
 // ---------------------------------------------------------------------------
 
+// uiTrace writes a debugging line to stderr when STRIKEHUB_TRACE is set.
+func uiTrace(format string, args ...any) {
+	if os.Getenv("STRIKEHUB_TRACE") != "" {
+		fmt.Fprintf(os.Stderr, "strikehub-ui %s %s\n",
+			time.Now().Format("15:04:05.000"), fmt.Sprintf(format, args...))
+	}
+}
+
+// trayReassertDelay is how long showWindow waits before re-asserting the
+// show. KWin de-iconifies a minimized window asynchronously, so the first map
+// can race the window manager; re-asserting once the WM has settled makes a
+// single tray click reliably bring the window back.
+const trayReassertDelay = 200 * time.Millisecond
+
 // showWindow pops the window into the taskbar and focuses it. It is safe to
 // call from any goroutine. The first call also attaches the minimize
 // watcher; later calls clear SKIP_TASKBAR/HIDDEN so the window manager
-// de-iconifies the window and the taskbar button comes back.
+// de-iconifies the window and the taskbar button comes back. Because the
+// window manager de-iconifies asynchronously, the show is re-asserted once
+// shortly after (see reassertShow) so a single tray click is enough.
 func (a *App) showWindow() {
+	uiTrace("showWindow: enter")
 	a.ensureXctl()
+	a.showNow()
+	go a.reassertShow()
+}
+
+// showNow maps the window, focuses it, and clears the tray-hidden EWMH state
+// so the taskbar entry returns and the window manager de-iconifies it. The
+// X fixups run on the private connection, off the GL thread.
+func (a *App) showNow() {
+	uiTrace("showNow: queue win.Show on GL thread")
 	fyne.Do(func() {
+		uiTrace("showNow[gl]: win.Show() inTray=%v", a.inTray)
 		a.win.Show()
 		a.win.RequestFocus()
 		a.shownOnce = true
 		a.inTray = false
+		uiTrace("showNow[gl]: win.Show() done")
 	})
 	if x := a.getXctl(); x != nil {
 		x.reveal()
+	} else {
+		uiTrace("showNow: no xctl yet (reveal skipped)")
 	}
+}
+
+// reassertShow re-runs the show a moment after showWindow. The window manager
+// (KWin) de-iconifies a minimized window asynchronously, so the first map can
+// race it and leave the window unmapped: a single tray click then appears to
+// do nothing — or flash into view and disappear — and a second click is
+// needed. By the time this fires the WM has finished de-iconifying and the
+// map sticks. It is a no-op if the window was hidden back to the tray in the
+// meantime, so it never fights the user. inTray is GL-thread state, so the
+// check and the show run together on the GL thread.
+func (a *App) reassertShow() {
+	time.Sleep(trayReassertDelay)
+	fyne.Do(func() {
+		if a.inTray {
+			uiTrace("reassert[gl]: skipped (inTray)")
+			return
+		}
+		uiTrace("reassert[gl]: win.Show() again")
+		a.win.Show()
+		a.win.RequestFocus()
+		if x := a.getXctl(); x != nil {
+			x.reveal()
+		}
+	})
 }
 
 // trayActive reports whether the daemon currently has a tray host. Before
@@ -421,6 +475,7 @@ func (a *App) ensureXctl() {
 			for i := 0; i < 3; i++ {
 				x := startXctl("StrikeHub", func() {
 					fyne.Do(func() {
+						uiTrace("onHidden[gl]: win.Hide() inTray->true")
 						a.win.Hide()
 						a.inTray = true
 					})

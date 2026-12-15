@@ -138,17 +138,38 @@ func xIntern(dpy *C.Display, s string) C.Atom {
 	return C.XInternAtom(dpy, cs, 0) // X's Bool is int; pass 0 (only_if_exists)
 }
 
-// reveal clears SKIP_TASKBAR and HIDDEN so the taskbar entry returns and the WM
-// de-iconifies the window. The caller is responsible for mapping and focusing.
-// The removals go out as EWMH ClientMessages so KWin actually acts on them.
+// reveal clears SKIP_TASKBAR and HIDDEN and maps the window so it returns to
+// the screen with its taskbar entry. The state removals go out as EWMH
+// ClientMessages so KWin acts on them, but KWin does not de-iconify on a state
+// removal alone — the window stays IsUnMapped — so an explicit XMapWindow is
+// sent on this private connection to make the WM map it back. GLFW's own
+// ShowWindow also maps, but its visibility check reads map_state and can skip
+// the map when it races the WM's iconify; asserting the map here is what makes
+// a single tray click reliably restore the window. Mapping an already-mapped
+// window is a no-op, so this is safe on every show.
 func (x *xctl) reveal() {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if x.closed {
 		return
 	}
+	uiTrace("reveal: enter map_state=%d", x.mapState())
 	C.sh_send_state(x.dpy, x.win, x.stateAt, 0, x.skipAt)
 	C.sh_send_state(x.dpy, x.win, x.stateAt, 0, x.hiddenAt)
+	C.XMapWindow(x.dpy, x.win)
+	C.XFlush(x.dpy)
+	uiTrace("reveal: sent state-removals + XMapWindow")
+}
+
+// mapState returns the window's current X map_state (0 = IsUnMapped,
+// 2 = IsViewable), or -1 if the attributes could not be read. Used by the
+// trace to confirm whether the window was unmapped when reveal ran.
+func (x *xctl) mapState() int {
+	var wa C.XWindowAttributes
+	if C.XGetWindowAttributes(x.dpy, x.win, &wa) == 0 {
+		return -1
+	}
+	return int(wa.map_state)
 }
 
 // watch reacts to minimize. It waits on the private connection's socket: a

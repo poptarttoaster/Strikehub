@@ -127,7 +127,7 @@ tested with the UI suite.
 **Limitation.** The actual wireless↔wired switch behavior needs the physical
 mouse (checklist below).
 
-### 6. Rapid trigger Off encoding — CODE FIXED, PHYSICAL VERIFICATION OUTSTANDING
+### 6. Rapid trigger Off encoding — HARDWARE-TESTED: level-0 "off" REJECTED by the device; warn/retry behavior correct
 
 **Fix.** `analogView` maps device rapid level 0 back to `RapidOff=true` so
 the checkbox round-trips with the writer, which encodes "off" as logical
@@ -138,9 +138,26 @@ claiming success; nothing is reported as applied that was not confirmed.
 **Tests.** `internal/daemon/pending_test.go`: level 0 → RapidOff mapping,
 non-zero levels unaffected, unavailable read → zero view.
 
-**Limitation.** The wire encoding of "off" is unverified on hardware. The
-user must confirm on the physical mouse that toggling rapid-off behaves and
-displays correctly. This is the first checklist item.
+**Physical verification (2026-12-15, live device).** Toggling rapid-off on
+both buttons was performed against the connected mouse. The writer's
+`SetRapidTrigger(level 0)` **times out** ("hidpp: timed out waiting for
+device response") on every attempt and the device **stays at level 1** —
+level 0 is not accepted as a rapid-trigger value. A level-1 write in the same
+session succeeds, so the timeout is specific to level 0, not a dead device.
+The reliability behavior worked exactly as designed: the daemon refused to
+claim success, surfaced "rapid-off encoding unverified … unchanged", marked
+the change pending, and retried with backoff (6 attempts before the change
+was reverted). Reverting to rapid-on (level 1) restored config↔device
+consistency; the mouse never physically left level 1, so there was no
+user-visible change.
+
+**Limitation.** The logical level-0 "off" encoding is **confirmed wrong** on
+this firmware: rapid trigger is valid only at levels 1–5 and has no "off"
+state reachable through the rapid-trigger setter. A genuine "rapid trigger
+off" would need a different mechanism (a separate feature flag/bit) that is
+not yet identified; until then rapid-off is non-functional, and the daemon
+correctly reports it as unconfirmed rather than applied. Identifying the
+correct encoding is future work.
 
 ### 7. Stop discarding JSON decoding errors — DONE
 
@@ -301,6 +318,54 @@ the no-profiles case.
 
 ---
 
+## Bug found during hardware verification — tray single-click open (this pass)
+
+**Symptom.** On KDE Plasma (XWayland), after minimize-to-tray a single
+left-click on the tray icon (one `Activate`) did not reliably bring the window
+back: it stayed `IsUnMapped` and a second click was often needed.
+
+**Root cause.** Two issues compounded:
+
+1. KWin does **not** de-iconify a window when `_NET_WM_STATE_HIDDEN` /
+   `_NET_WM_STATE_SKIP_TASKBAR` are merely *removed*; the window stays
+   `IsUnMapped`. Clearing the EWMH state alone (what `reveal()` used to do)
+   is not enough to restore it.
+2. The state-removal ClientMessages went out on the private X connection while
+   the actual map came from GLFW's `ShowWindow` on the GL thread's connection
+   — two connections with no ordering, so the map could race the WM's
+   iconify. GLFW's `_glfwPlatformShowWindow` also early-returns when it thinks
+   the window is already visible, so `win.Show()` can skip the map entirely.
+
+**Fix.** `reveal()` (`internal/ui/xtray.go`) now sends an explicit
+`XMapWindow` on the private connection *after* the two state-removal
+ClientMessages, so the removals and the map are ordered on one connection and
+KWin processes the HIDDEN removal before the MapRequest. `showWindow`
+(`internal/ui/app.go`) additionally re-asserts the show once after 200 ms
+(`reassertShow`) as a race safety net, guarded by `inTray` so it never re-shows
+a window the user has hidden back to the tray. Mapping an already-mapped
+window is a no-op, so the extra map is harmless.
+
+**Verification (2026-12-15, live KWin session).**
+
+- `SIGUSR1` (the exact signal the daemon sends on tray open) restored the
+  window **4/4** cycles: `IsUnMapped` + `[HIDDEN, SKIP_TASKBAR]` → one signal
+  → `IsViewable` + `[FOCUSED]`.
+- A real D-Bus `org.kde.StatusNotifierItem.Activate` **method call** (the
+  message Plasma sends on left-click) restored the window **4/4**, with the
+  daemon logging "signalled to open window" and exactly one GUI process (no
+  duplicate spawn).
+- Trace (`STRIKEHUB_TRACE=1`) confirmed the ordering: `reveal: enter
+  map_state=0` → `XMapWindow` → window `IsViewable`; the 200 ms re-assert then
+  found `map_state=2` and was a no-op.
+
+**Harness note.** An early apparent failure was a `dbus-send` artifact:
+fire-and-forget `dbus-send` (no `--print-reply`) emits a D-Bus *signal*, not a
+*method call*, which systray does not route to the `Activate` handler. With
+`--print-reply` (a proper method call, as Plasma sends) the path works. This
+is a test-tool quirk, not a product issue.
+
+---
+
 ## Automated tests — coverage vs the review's list
 
 New hermetic tests (no device, no GUI, no network): `internal/store`
@@ -355,33 +420,56 @@ Environment: Go 1.27.5, `GOFLAGS=-mod=mod GOPROXY=off GOSUMDB=off`,
 
 ---
 
-## Hardware checklist (needs the user — nothing here was performed by this pass)
+## Hardware checklist (user-assisted; status updated as items are walked)
 
 1. **RapidOff (finding 6):** toggle rapid trigger off on the physical mouse;
    confirm behavior matches and the UI checkbox reflects it after a refresh.
+   — **TESTED 2026-12-15:** level-0 "off" is **rejected** by the device:
+   `SetRapidTrigger(level 0)` times out every attempt and the device stays
+   at level 1, while a level-1 write in the same session succeeds. The
+   daemon's warn/pending/retry behavior worked as designed (nothing
+   reported as applied); the change was reverted cleanly. The level-0
+   encoding is confirmed wrong on this firmware — a real "rapid off" needs
+   a different mechanism (future work). See finding 6.
 2. **Tray UX (findings 12–14):** on KDE Plasma (XWayland): left-click tray
    icon opens the window, right-click menu works, minimize hides to tray and
    the tray icon brings it back; taskbar entry behavior unchanged.
+   — **FIXED + VERIFIED 2026-12-15:** the single-click open bug (window stayed
+   `IsUnMapped`) is fixed by an explicit `XMapWindow` in `reveal()` plus a
+   200 ms re-assert (see "Bug found during hardware verification"). Left-click
+   open verified **4/4** via `SIGUSR1` and **4/4** via a real D-Bus `Activate`
+   method call (the message Plasma sends); right-click menu, minimize-to-tray
+   and taskbar behavior confirmed working. A literal physical tray click is
+   the final confirmation.
 3. **No-tray accessibility (finding 13):** with no tray host available,
-   minimize leaves a normal taskbar entry (window reachable).
+   minimize leaves a normal taskbar entry (window reachable). — pending.
 4. **Wired/wireless polling (finding 5):** with the mouse wired at a 1000 Hz
    ceiling and 8000 Hz desired, the banner shows the deferred/pending state
    and the preference is not lost; switching to LIGHTSPEED wireless applies
-   8000 Hz.
+   8000 Hz. — pending.
 5. **Reset detection (finding 4):** unplug/replug the mouse (USB
    re-enumeration → Onboard mode); the daemon re-applies the policy within
-   ~6 s (check the daemon log for "firmware reset detected").
+   ~6 s (check the daemon log for "firmware reset detected"). — pending.
 6. **Restore flow (finding 8):** back up, modify, restore; confirm the
    recovery backup appears before the restore and a deliberate failure names
    the sector + recovery path.
+   — **VERIFIED 2026-12-15:** recovery backup created and logged *before*
+   the restore; config round-tripped byte-identical (defaultSlot 1→2→1,
+   sha256 stable). The deliberate-failure naming leg still needs a real
+   mid-write interruption.
 7. **No-op writes (finding 9):** setting a profile name/rate to its current
-   value performs no flash write (no device activity in the log).
+   value performs no flash write (no device activity in the log). — pending.
 8. **Single instance (finding 10):** starting a second daemon while one runs
    exits quietly; the running instance keeps serving.
+   — **VERIFIED 2026-12-15:** second daemon exits with "strikehubd is
+   already running"; the running instance keeps serving.
 9. **GUI re-registration (finding 11):** restart the daemon, then tray
    "Open" reuses the running GUI instead of spawning a duplicate.
+   — **VERIFIED 2026-12-15:** daemon restart → GUI re-registers on the 30 s
+   tick → tray Activate signals the running GUI ("signalled to open
+   window"); exactly one GUI process, no duplicate.
 10. **Visual parity (finding 14):** design, illustration, sliders and icons
-    unchanged.
+    unchanged. — pending.
 
 ---
 
