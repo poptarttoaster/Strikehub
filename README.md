@@ -67,11 +67,27 @@ order, so a `99-` rule sets the tag too late:
 
 ```sh
 sudo tee /etc/udev/rules.d/70-logitech-superstrike.rules >/dev/null <<'EOF'
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="usb", ATTRS{idVendor}=="046d", MODE="0660", TAG+="uaccess"
+# Wireless Superstrike via the LIGHTSPEED receiver: the exact modalias of
+# the hid-logitech-dj child device (bus 0003, group 0102, vendor 046d,
+# product 40bd). Verified against live sysfs and the kernel's encoding.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{modalias}=="hid:b0003g0102v0000046Dp000040BD", MODE="0660", TAG+="uaccess"
+# Wired Superstrike (direct USB): the 046d:c0a8 identity captured from the
+# kernel USB log when the mouse was plugged in by cable.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c0a8", MODE="0660", TAG+="uaccess"
 EOF
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
+
+The rule grants access to the two verified Superstrike identities only — not
+to every Logitech device, and not to the receiver's own hidraw nodes. The
+wireless line matches the exact HID modalias the kernel exports for the mouse
+(`hid:b%04Xg%04Xv%08Xp%08X`, from `hid-core.c`; the `0102` group is assigned
+by `hid-logitech-dj` for every LIGHTSPEED/DJ receiver child device and is
+stable across kernel versions). The wired line matches the `046d:c0a8` USB
+identity captured from the kernel log. StrikeHub opens only the mouse's
+hidraw nodes — never the receiver's or raw USB devices — so no broader access
+is needed; the daemon skips hidraw nodes it cannot open and reports a
+permission problem only when no accessible node answers at all.
 
 Then replug the dongle (or reboot).
 

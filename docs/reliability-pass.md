@@ -1154,6 +1154,91 @@ change reads, logs or writes it.
 
 ---
 
+### M5. The documented udev rule grants broader access than needed — FIXED
+
+**Status: confirmed at `c385d23`, still applies at `b541909`.** The README
+rule (README.md:61–76) granted `uaccess` by Logitech vendor alone on hidraw
+and USB devices, while the daemon opens only the mouse's hidraw nodes for
+device I/O (internal/hidpp/device.go:24–56). A vendor-wide rule hands the
+logged-in user read/write access to every Logitech device plugged in — the
+receiver and unrelated peripherals included — far beyond what StrikeHub
+needs. The README was unchanged since the reviewed commit, so the finding
+applies as written.
+
+**Rule design — the narrowest rule the verified identifiers support.** Per
+the acceptance criteria, every identifier in the narrowed rule is
+evidence-backed and nothing is guessed:
+
+- **Wireless mouse `046d:40bd`.** The rule matches the exact modalias of the
+  hid-logitech-dj child device — `hid:b0003g0102v0000046Dp000040BD` — read
+  live from sysfs (`/sys/bus/hid/devices/0003:046D:40BD.000C/modalias`,
+  byte-checked with `od`). The encoding is source-verified, not a guess: the
+  kernel's hid core exports modalias as `hid:b%04Xg%04Xv%08Xp%08X` from
+  `hdev->bus/group/vendor/product` (`hid-core.c`), and `hid-logitech-dj`
+  assigns `HID_GROUP_LOGITECH_DJ_DEVICE` (`0x0102`) to every non-27MHz
+  receiver child device (`hid-logitech-dj.c`). The group constant exists
+  since Linux 4.4 and is unchanged through 6.12, so the string is stable
+  across kernel versions rather than a snapshot of one build.
+- **Wired mouse `046d:c0a8`.** The rule matches the USB vendor/product. The
+  identity comes from the kernel journal capture recorded under H1 (this
+  doc: `usb 6-4: New USB device found, idVendor=046d, idProduct=c0a8`), not
+  a guess. The wired device is not connected during this pass, so its
+  hid-device modalias could not be live-probed; the rule therefore uses the
+  USB-level attributes the capture proves. udev's `ATTRS` searches the
+  devpath upwards and multiple `ATTRS` clauses must match on the same
+  device — the USB device carries both `idVendor` and `idProduct`.
+- **Receiver `046d:c54d` — deliberately not granted.** Its hid modalias is
+  `hid:b0003g0001v0000046Dp0000C54D` (live sysfs), a different string from
+  the wireless line, and its USB product is `c54d`, not `c0a8`, so neither
+  line matches the receiver's hidraw nodes. StrikeHub never writes to the
+  receiver (H1 excludes it from eligibility), so denying it is correct and
+  safe.
+- The `SUBSYSTEM=="usb"` vendor-wide line is **removed**: the codebase has
+  zero usbfs/libusb/USBDEVFS references (grep over all non-test Go files,
+  exit 1), so raw USB device nodes are never opened.
+
+Rule ordering is preserved: the file stays numbered `70-`, below systemd's
+`73-seat-late.rules`, which is what turns the `uaccess` tag into the
+per-user ACL. The live installation's existing rule is **not** modified by
+this pass (udev configuration is out of scope and stays the source of
+truth); adopting the narrowed rule is a user decision via the steps in the
+README.
+
+**Daemon-side tolerance — the narrowing's safety property.**
+`hidpp.Discover` already skips hidraw nodes that fail to open with a
+permission error (`os.IsPermission` → `permDenied = true`, continue;
+device.go:40–46), and `findMouse` consults `permDenied` only when nothing at
+all was discovered (daemon.go:682–687). So receiver nodes becoming
+inaccessible under the narrowed rule cannot block mouse discovery: an
+accessible mouse node is still found and published, while a discovery where
+every node is denied fails closed with the udev hint instead of writing
+anywhere.
+
+**Test result.** Hermetic, no hardware and no device nodes:
+`internal/daemon/findmouse_test.go` adds two tests over the H1 lineup
+harness. `TestFindMouseNarrowRulePermDeniedWithMouse` returns the
+identity-verified genuine device with `permDenied=true` (the receiver's
+nodes denied): `findMouse` selects the genuine device and `connectAsync`
+publishes it. `TestFindMousePermDeniedAloneNoWrites` returns no devices with
+`permDenied=true`: `findMouse` fails closed with the udev hint and
+`connectAsync` publishes nothing, so no write can reach any device. Both
+green, and the full H1/M4 lineup suite stays green. `gofmt` clean on the
+touched file; `git diff --check`, `go build ./...`, `go vet ./...`,
+`go test ./...` and `go test -race ./...` green; both native builds compile
+to `/tmp/opencode/m5-check/` — not installed, not run against the live
+setup.
+
+**Remaining limitation.** No physical-device claims. The wired transport's
+rule line is journal-evidence only — the device was not connected during
+this pass, so the hidraw-node-under-that-USB-device topology is
+standard-but-unprobed here (the same devpath-walk mechanism is live-proven
+for the wireless topology: the installed vendor-wide rule's ACL on hidraw11
+comes from the receiver's USB ancestor). The user's deliberate 1 kHz
+polling setting is untouched: no code path or test in this change reads,
+logs or writes it.
+
+---
+
 ## Rollback
 
 The live installation is untouched and remains the source of truth:

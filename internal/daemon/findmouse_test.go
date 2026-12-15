@@ -138,3 +138,70 @@ func TestConnectAsyncGenuineWins(t *testing.T) {
 		t.Errorf("published device is %v, want the identity-verified genuine device", published.Name)
 	}
 }
+
+// TestFindMouseNarrowRulePermDeniedWithMouse pins the daemon-side guarantee
+// behind review M5's narrow udev rule: when the rule grants access only to
+// the mouse, the receiver's hidraw nodes stay inaccessible and discovery
+// skips them with permDenied set — but a verified mouse on an accessible
+// node must still be found and published. permDenied is consulted only
+// when nothing at all was discovered.
+func TestFindMouseNarrowRulePermDeniedWithMouse(t *testing.T) {
+	genuine := fakeDevice("Logitech X2 SUPERSTRIKE", 0x046D, 0x40BD)
+	d := silentDaemon(t)
+	d.discover = func() ([]*hidpp.Device, bool, error) {
+		return []*hidpp.Device{genuine}, true, nil
+	}
+
+	dev, err := d.findMouse()
+	if err != nil {
+		t.Fatalf("findMouse with the mouse accessible and receiver nodes denied: %v", err)
+	}
+	if dev != genuine {
+		t.Errorf("findMouse selected %v, want the identity-verified 046d:40bd device", dev.Name)
+	}
+
+	d.connectAsync()
+	d.mu.Lock()
+	connected, published := d.connected, d.dev
+	d.mu.Unlock()
+	if !connected {
+		t.Fatal("narrow-rule discovery with the mouse present: daemon should connect")
+	}
+	if published != genuine {
+		t.Errorf("published device is %v, want the identity-verified genuine device", published.Name)
+	}
+}
+
+// TestFindMousePermDeniedAloneNoWrites pins the complementary half of the
+// narrow-rule contract: with no accessible node at all (rule missing, or
+// numbered too late for 73-seat-late.rules), discovery reports the
+// permission problem as a udev hint and nothing is published — so no write
+// can reach any device.
+func TestFindMousePermDeniedAloneNoWrites(t *testing.T) {
+	d := silentDaemon(t)
+	d.discover = func() ([]*hidpp.Device, bool, error) {
+		return nil, true, nil
+	}
+
+	dev, err := d.findMouse()
+	if err == nil {
+		t.Fatal("findMouse accepted a permission-denied discovery with no devices")
+	}
+	if dev != nil {
+		t.Errorf("findMouse returned a device alongside the error: %v", dev)
+	}
+	if !strings.Contains(err.Error(), "udev") {
+		t.Errorf("error should point at the udev rule, got: %v", err)
+	}
+
+	d.connectAsync()
+	d.mu.Lock()
+	connected, published, lastErr := d.connected, d.dev, d.lastErr
+	d.mu.Unlock()
+	if connected || published != nil {
+		t.Errorf("permission-denied discovery must publish nothing (connected=%v, dev=%v)", connected, published)
+	}
+	if !strings.Contains(lastErr, "udev") {
+		t.Errorf("lastErr should mention the udev rule, got %q", lastErr)
+	}
+}
