@@ -310,6 +310,10 @@ invariants preserved: `app.go` stays at exactly its 3 baseline hunks;
 `xtray.go`/`haptics.go`/`slider.go` stay clean. Physical visual confirmation
 is a checklist item.
 
+**Confirmation.** Done 2026-12-15: the user walked the live GUI (opened from
+the tray) and confirmed design, illustration, sliders, icons and the click
+heatmap are unchanged and working (checklist item 10).
+
 ---
 
 ## Bug found by the new tests (fixed in `44551a6`)
@@ -541,7 +545,14 @@ Environment: Go 1.27.5, `GOFLAGS=-mod=mod GOPROXY=off GOSUMDB=off`,
    tick → tray Activate signals the running GUI ("signalled to open
    window"); exactly one GUI process, no duplicate.
 10. **Visual parity (finding 14):** design, illustration, sliders and icons
-    unchanged. — pending.
+    unchanged.
+    — **VERIFIED 2026-12-15 (user eyeball on the live GUI):** with the window
+    opened from the tray, the user walked the tabs and confirmed the design,
+    product illustration, custom sliders and icons are unchanged (the
+    polished dark UI as approved) and the click heatmap still renders and
+    tracks correctly on the mouse. No visual drift from the reliability
+    pass; the only UI additions remain the pending-state banner fields and
+    the tray-gated minimize. Item complete.
 
 ---
 
