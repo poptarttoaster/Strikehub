@@ -92,15 +92,26 @@ type ProfileSector struct {
 
 const currentVersion = 1
 
+// Base returns the base configuration directory ($XDG_CONFIG_HOME when set
+// and non-empty, otherwise ~/.config) without creating it. Files placed
+// next to the config directory must follow the same override: the autostart
+// entry lives in $XDG_CONFIG_HOME/autostart (review L1).
+func Base() (string, error) {
+	if base := os.Getenv("XDG_CONFIG_HOME"); base != "" {
+		return base, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".config"), nil
+}
+
 // Dir returns the config directory, creating it if needed.
 func Dir() (string, error) {
-	base := os.Getenv("XDG_CONFIG_HOME")
-	if base == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		base = filepath.Join(home, ".config")
+	base, err := Base()
+	if err != nil {
+		return "", err
 	}
 	dir := filepath.Join(base, "strikehub")
 	if err := os.MkdirAll(dir, 0o755); err != nil {

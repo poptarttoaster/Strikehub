@@ -47,16 +47,41 @@ against real hardware — the full engineering log is in
 
 ### Build from source
 
-Requires Go 1.26+. The daemon is pure Go; the GUI needs cgo with X11 and
-OpenGL development headers (e.g. `libx11-dev`, `libgl1-mesa-dev`, or your
-distro's `xorg-dev` equivalent).
+Requires Go 1.26.3 or newer (the version pinned by `go.mod`). The daemon is
+pure Go; the GUI needs cgo — a C toolchain plus the X11 and OpenGL
+development headers that GLFW (pulled in by Fyne) and the GL bindings
+compile against (GLFW links `libX11 libXrandr libXinerama libXi libXcursor
+libXxf86vm`; the GL bindings need `GL/glx.h` and friends; GLFW's joystick
+layer reads `linux/input.h`, which ships with the C library headers):
+
+| Distro        | Packages                                                                                                          |
+| ------------- | ----------------------------------------------------------------------------------------------------------------- |
+| Arch          | `base-devel libx11 libxrandr libxinerama libxi libxcursor libxxf86vm xorgproto libglvnd mesa`                      |
+| Debian/Ubuntu | `build-essential libx11-dev libxrandr-dev libxinerama-dev libxi-dev libxcursor-dev libxxf86vm-dev libgl1-mesa-dev` |
+| Fedora        | `gcc make libX11-devel libXrandr-devel libXinerama-devel libXi-devel libXcursor-devel libXxf86vm-devel mesa-libGL-devel kernel-headers` |
+
+On Arch the GL headers and `libGL` come from `libglvnd` (the runtime driver
+is `mesa`); Debian/Ubuntu and Fedora equivalents come from their Mesa dev
+packages. Debian/Ubuntu also have the `xorg-dev` umbrella if you prefer it.
 
 ```sh
 git clone https://github.com/poptarttoaster/Strikehub
-cd strikehub
+cd Strikehub
 go build -o bin/strikehubd ./cmd/strikehubd
 go build -o bin/strikehub-gui ./cmd/strikehub-gui
 ```
+
+### Desktop requirements
+
+- **Display server** — the GUI uses GLFW's X11 backend, so on a Wayland
+  session it runs through XWayland (present by default on KDE Plasma and
+  GNOME).
+- **Tray** — the daemon publishes a `StatusNotifierItem` over the session
+  D-Bus. KDE Plasma's tray shows it natively; GNOME Shell needs an
+  AppIndicator-style extension.
+- **Autostart** — the entry the app writes is a standard XDG autostart
+  desktop file, picked up at login by KDE Plasma, GNOME, XFCE, and other
+  compliant desktops.
 
 ### Mouse permissions (one-time udev rule)
 
@@ -98,8 +123,10 @@ Then replug the dongle (or reboot).
 ```
 
 The daemon registers the tray icon and spawns the GUI hidden; click the tray
-icon to open it. Config lives in `~/.config/strikehub`; autostart can be
-enabled from the GUI.
+icon to open it. Config lives in `$XDG_CONFIG_HOME/strikehub`, falling back
+to `~/.config/strikehub` when `XDG_CONFIG_HOME` is unset; enabling autostart
+writes a standard XDG autostart entry under the same base
+(`$XDG_CONFIG_HOME/autostart/strikehub.desktop`).
 
 ## Status
 

@@ -1337,6 +1337,115 @@ code path or test in this change reads, logs or writes it.
 
 ---
 
+### L1. Source installation docs and the autostart entry — FIXED
+
+**Status: confirmed at `c385d23`, still applies at `66dcab7`.** The code in
+this area was unchanged since the reviewed commit. At `c385d23`
+`setAutostart` (ops.go:1449–1487) rendered the entry from an `Exec=%s`
+template with the raw absolute path — no quoting, no escaping — and
+hardcoded `filepath.Join(home, ".config", "autostart")` while `store.Dir`
+(store.go:96–108) honored `XDG_CONFIG_HOME`. The reviewer's separate GLib
+check confirmed the Exec failure mode directly: GLib refuses an unquoted
+Exec value for an executable under a directory containing a space (a
+reserved character must be quoted as a whole) and loaded the entry once it
+was quoted. The `~/.config` placement is a static mismatch: the autostart
+entry ignored the XDG override the rest of the config follows. The README
+side applied as written too: "Go 1.26+" against `go.mod`'s `go 1.26.3`,
+`cd strikehub` against a clone that creates `Strikehub`, and a dependency
+one-liner naming no real packages.
+
+**Fix — smallest coherent change per root cause; the encoding was verified
+layer by layer against the real consumers.**
+
+- **Escaping (ops.go:1743–1818).** New `desktopExecArg` emits the
+  file-level bytes every consumer of the file agrees on, verified against
+  GLib 2.90 (`g_key_file_load_from_file`, `g_shell_parse_argv`,
+  `g_desktop_app_info` launch with an argv recorder) and
+  desktop-file-validate 0.29 with real files and real launches. GKeyFile's
+  file parser unescapes only `\\ \n \t \r`; any other backslash sequence
+  (`\$ \"` and the like) makes it drop the whole Exec key, so the entry
+  fails to load — a literal backslash, quote, dollar sign or backtick is
+  therefore written as two backslashes plus the character, which the
+  key-file layer reduces to one and `g_shell_parse_argv` collapses (inside
+  double quotes) to the literal. Raw control bytes fail the validator's
+  control-character check, so newline, tab and carriage return are written
+  as the two-byte key-file escapes `\n \t \r`. Percent signs are doubled
+  (`%` → `%%`) unconditionally, quoted or not: GLib expands field codes
+  before shell-parsing and silently drops a percent followed by an unknown
+  character, and percent is a field-code introducer rather than a reserved
+  character, so doubling does not force quoting. An argument containing
+  any of the spec's 19 reserved characters (space, tab, newline, `"`, `'`,
+  `\`, `>`, `<`, `~`, `|`, `&`, `;`, `$`, `*`, `?`, `#`, `(`, `)`, `` ` ``)
+  or any other control byte is quoted as a whole; reserved characters that
+  need no escape form stay raw inside the quotes. The old template's
+  unquoted Exec is exactly the shape GLib refuses to load.
+- **XDG placement (store.go:99–108, ops.go:1833–1877).** Extracted
+  `store.Base()` — `XDG_CONFIG_HOME` when set and non-empty, else
+  `$HOME/.config`, creating nothing on disk; `Dir()` is now `Base()` plus
+  the `strikehub` subdir and its create. `setAutostart` writes
+  `$XDG_CONFIG_HOME/autostart/strikehub.desktop` (fallback
+  `~/.config/autostart`) — the same base as the config file, no hardcoded
+  home. Removal semantics (missing entry is not an error) and the
+  `Autostart` config persistence are unchanged.
+- **Docs (README.md).** Install now states Go 1.26.3+ (the `go.mod` pin),
+  `cd Strikehub` (the clone directory), and the full native dependency set
+  per distro — verified against package ownership on the build machine:
+  Arch `base-devel libx11 libxrandr libxinerama libxi libxcursor
+  libxxf86vm xorgproto libglvnd mesa` (GLFW's link line and include set;
+  `linux/input.h` ships with the C library headers), with Debian/Ubuntu and
+  Fedora equivalents. A new Desktop-requirements section documents the
+  display server (the GUI uses GLFW's X11 backend, so Wayland sessions run
+  it through XWayland), the tray (systray is a pure D-Bus
+  `StatusNotifierItem`: KDE Plasma shows it natively, GNOME Shell needs an
+  AppIndicator-style extension), and XDG autostart pickup. The Run section
+  names the config and autostart paths in XDG terms. Source-only
+  distribution is unchanged — the repo ships source and docs only.
+
+**Test result.** Hermetic, no hardware and no real config touched:
+`internal/daemon/autostart_test.go` — `TestDesktopExecArg` pins the exact
+file-level bytes for 20 cases (every escape form, every quoting trigger,
+`%` doubling quoted and unquoted, the `a\$b` and trailing-backslash
+composites, control-character escapes); `TestDesktopExecArgKeyFileSafe`
+sweeps every printable ASCII character and asserts the encoding never
+contains a key-file-invalid escape and that quoting triggers exactly on
+reserved plus control characters; `TestAutostartContent` pins the entry
+structure and the quoted Exec for a space path;
+`TestSetAutostartXDGConfigHome` (temp `XDG_CONFIG_HOME` and `HOME`)
+asserts the entry lands under `$XDG_CONFIG_HOME/autostart`, never leaks
+into `$HOME/.config`, its Exec matches `desktopExecArg` of the real test
+binary, the config persists true→false, and re-removal is a no-op;
+`TestSetAutostartHomeFallback` covers the no-XDG case.
+`internal/store/store_test.go` adds `TestBaseXDGConfigHome`,
+`TestBaseHomeFallback`, `TestBaseNoHomeErrors` and
+`TestDirUsesBaseAndCreates` (Base creates nothing; Dir creates the
+`strikehub` subdir under it).
+
+The encoding was additionally verified out-of-band with real GLib launches
+(probe artifacts under /tmp, not shipped): all 14 pathological paths —
+space, `%`, `$`, backtick, `\`, `"`, `'`, `<>`, trailing `\`, the `\`+`$`
+composite, newline, tab, carriage return and a kitchen sink — pass
+desktop-file-validate 0.29, restore byte-exactly through GKeyFile, and
+launch through `g_desktop_app_info` with the original argv (the recorded
+argv keeps the control characters and the expanded percent).
+
+`gofmt` clean on the touched files; `git diff --check`, `go build ./...`,
+`go vet ./...`, `go test ./...` and `go test -race ./...` green; both native
+builds compile to `/tmp/opencode/l1-check/` — not installed, not run against
+the live setup.
+
+**Remaining limitation.** A path containing a literal `%` cannot be launched
+by GLib under any encoding: the load-time existence check runs on the
+pre-expansion Exec string (gdesktopappinfo-main.c:2234), so the
+spec-mandated `50%%` form points at a mirror path that does not exist, and
+the raw form is silently mangled at expansion (`50%/cmd` → `50cmd`). The
+`%%` encoding is still the correct, validator-clean choice, and paths
+without a percent sign — the overwhelmingly common case — are fully fixed;
+the limitation is GLib's, documented here rather than worked around. The
+user's deliberate 1 kHz polling setting is untouched: no code path or test
+in this change reads, logs or writes it.
+
+---
+
 ## Rollback
 
 The live installation is untouched and remains the source of truth:

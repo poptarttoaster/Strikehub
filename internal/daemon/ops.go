@@ -1740,6 +1740,101 @@ func (d *Daemon) recoveryBackup() (string, error) {
 // Autostart
 // ---------------------------------------------------------------------------
 
+// desktopExecArg escapes one argument for a desktop-entry Exec value
+// (review L1). The encoding must satisfy every consumer of the file, so it
+// was verified layer by layer against GLib 2.90 (g_key_file_load_from_file,
+// g_shell_parse_argv, g_desktop_app_info launch) and desktop-file-validate
+// 0.29 with real files and real launches:
+//
+//   - GKeyFile's file parser unescapes only \s \n \t \r and \\; any other
+//     backslash sequence (\$ \" \`) is an invalid escape that makes it drop
+//     the whole Exec key, and the entry then fails to load. A literal
+//     backslash, quote, dollar or backtick is therefore written as two
+//     backslashes plus the character: the key-file layer reduces that to
+//     one backslash plus the character …
+//   - … which g_shell_parse_argv then collapses (inside the double quotes)
+//     to the literal character in the launched argv.
+//   - desktop-file-validate rejects raw control bytes in the file, so
+//     newline, tab and carriage return are written as the two-byte
+//     key-file escapes \n \t \r; GLib recovers the real control character
+//     and the shell parser keeps it inside quotes.
+//   - Percent signs are doubled (% -> %%) unconditionally, quoted or not:
+//     GLib expands field codes before shell-parsing and silently drops a
+//     percent followed by an unknown character. The spec lists percent as
+//     a field-code introducer, not a reserved character, so it does not
+//     force quoting by itself.
+//
+// An argument containing a reserved character (space, tab, newline, ", ',
+// \, >, <, ~, |, &, ;, $, *, ?, #, (, ), `) or any other control character
+// is quoted as a whole. An unquoted reserved character makes the entry
+// invalid — GLib refuses to load an Exec value with an unquoted space,
+// which is how the old unquoted template failed under a directory whose
+// name contains one. Reserved characters that need no escape form stay raw
+// inside the quotes, where both the validator and the shell parser accept
+// them.
+func desktopExecArg(arg string) string {
+	const reserved = " \t\n'\\><~|&;$*?#()\"`"
+	needsQuote := false
+	for i := 0; i < len(arg); i++ {
+		if c := arg[i]; c < 0x20 || c == 0x7f || strings.IndexByte(reserved, c) >= 0 {
+			needsQuote = true
+			break
+		}
+	}
+	if !needsQuote {
+		return strings.ReplaceAll(arg, "%", "%%")
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := 0; i < len(arg); i++ {
+		switch c := arg[i]; c {
+		case '\\':
+			// Four file-level backslashes: the key-file layer turns each
+			// \\ pair into one (yielding \\), and the shell layer turns
+			// that \\ into a single literal backslash.
+			b.WriteString(`\\\\`)
+		case '"':
+			// Two file-level backslashes plus the quote: key-file yields
+			// \" and the shell layer yields the literal quote.
+			b.WriteString(`\\"`)
+		case '$':
+			b.WriteString(`\\$`)
+		case '`':
+			b.WriteString(`\\` + "`")
+		case '%':
+			b.WriteString("%%")
+		case '\n':
+			b.WriteString(`\n`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// autostartContent renders the autostart desktop entry for the executable
+// at exe. The Exec argument goes through desktopExecArg so a path with
+// reserved characters (a directory containing a space, say) stays loadable.
+func autostartContent(exe string) string {
+	return fmt.Sprintf(`[Desktop Entry]
+Type=Application
+Name=StrikeHub
+Comment=StrikeHub daemon for the Logitech PRO X2 SUPERSTRIKE
+Exec=%s
+Terminal=false
+X-GNOME-Autostart-enabled=true
+`, desktopExecArg(exe))
+}
+
+// setAutostart writes or removes the user autostart entry. The entry lives
+// in $XDG_CONFIG_HOME/autostart (default ~/.config/autostart), following the
+// same XDG_CONFIG_HOME override the config directory honors (review L1 —
+// the old code hardcoded ~/.config while store.Dir honored the override).
 func (d *Daemon) setAutostart(enabled bool) error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -1748,22 +1843,15 @@ func (d *Daemon) setAutostart(enabled bool) error {
 	if abs, err := filepath.Abs(exe); err == nil {
 		exe = abs
 	}
-	home, err := os.UserHomeDir()
+	base, err := store.Base()
 	if err != nil {
 		return err
 	}
-	dir := filepath.Join(home, ".config", "autostart")
+	dir := filepath.Join(base, "autostart")
 	path := filepath.Join(dir, "strikehub.desktop")
 
 	if enabled {
-		content := fmt.Sprintf(`[Desktop Entry]
-Type=Application
-Name=StrikeHub
-Comment=StrikeHub daemon for the Logitech PRO X2 SUPERSTRIKE
-Exec=%s
-Terminal=false
-X-GNOME-Autostart-enabled=true
-`, exe)
+		content := autostartContent(exe)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}

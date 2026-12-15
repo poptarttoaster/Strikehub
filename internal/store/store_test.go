@@ -368,3 +368,71 @@ func TestValidateRejectsDuplicateMappings(t *testing.T) {
 		}
 	})
 }
+
+// TestBaseXDGConfigHome pins the review-L1 base-directory rule: a set,
+// non-empty XDG_CONFIG_HOME wins, and Base() creates nothing on disk
+// (only Dir() creates directories).
+func TestBaseXDGConfigHome(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", base)
+	t.Setenv("HOME", t.TempDir()) // the fallback must not kick in
+
+	got, err := Base()
+	if err != nil {
+		t.Fatalf("Base: %v", err)
+	}
+	if got != base {
+		t.Errorf("Base() = %q, want %q", got, base)
+	}
+	if _, err := os.Lstat(filepath.Join(base, "strikehub")); !os.IsNotExist(err) {
+		t.Errorf("Base() created the strikehub subdir (err=%v)", err)
+	}
+}
+
+// TestBaseHomeFallback covers the unset/empty XDG_CONFIG_HOME case: the
+// base is $HOME/.config, also uncreated.
+func TestBaseHomeFallback(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", home)
+
+	got, err := Base()
+	if err != nil {
+		t.Fatalf("Base: %v", err)
+	}
+	if want := filepath.Join(home, ".config"); got != want {
+		t.Errorf("Base() = %q, want %q", got, want)
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".config")); !os.IsNotExist(err) {
+		t.Errorf("Base() created ~/.config (err=%v)", err)
+	}
+}
+
+// TestBaseNoHomeErrors: with neither XDG_CONFIG_HOME nor HOME set, the
+// UserHomeDir failure must propagate rather than yielding a bogus base.
+func TestBaseNoHomeErrors(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", "")
+
+	if _, err := Base(); err == nil {
+		t.Error("Base() must fail when neither XDG_CONFIG_HOME nor HOME is set")
+	}
+}
+
+// TestDirUsesBaseAndCreates: Dir() places strikehub under Base() and
+// creates it.
+func TestDirUsesBaseAndCreates(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", base)
+
+	dir, err := Dir()
+	if err != nil {
+		t.Fatalf("Dir: %v", err)
+	}
+	if want := filepath.Join(base, "strikehub"); dir != want {
+		t.Errorf("Dir() = %q, want %q", dir, want)
+	}
+	if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+		t.Errorf("Dir() did not create %q (err=%v)", dir, err)
+	}
+}
