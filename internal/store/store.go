@@ -96,7 +96,7 @@ func Dir() (string, error) {
 		if err != nil {
 			return "", err
 		}
-		base = home
+		base = filepath.Join(home, ".config")
 	}
 	dir := filepath.Join(base, "strikehub")
 	if err := os.MkdirAll(dir, 0o755); err != nil {

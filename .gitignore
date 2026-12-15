@@ -1,0 +1,8 @@
+# build output
+bin/
+
+# runtime state (config/backups live under $XDG_CONFIG_HOME/strikehub, but an
+# older store.Dir() bug wrote config.json into the repo root — ignore it so it
+# can never be committed again)
+config.json
+backups/
