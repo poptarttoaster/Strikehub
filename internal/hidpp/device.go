@@ -294,28 +294,76 @@ func (d *Device) CurrentDPI() (int, error) {
 	return v, nil
 }
 
-// SetDPI sets sensor 0's DPI. Extended (0x2202) setSensorDpi is fn6 and takes
-// X, Y and LOD words; classic (0x2201) setSensorDpi is fn3 with just X.
-func (d *Device) SetDPI(dpi int) error {
+// sensorCaps reads the 0x2202 fn1 sensor-capabilities byte for sensor 0.
+// Bit 0 = independent DPI_Y, bit 1 = LOD control (Superstrike: 0x0F).
+func (d *Device) sensorCaps(idx byte) (dpiY, lod bool, err error) {
+	r, err := d.Call(idx, 0x01, 0x00)
+	if err != nil {
+		return false, false, err
+	}
+	if len(r) < 3 {
+		return false, false, ErrShortRead
+	}
+	return r[2]&1 != 0, r[2]&2 != 0, nil
+}
+
+// SetDPI sets sensor 0's DPI (X and Y). The extended feature (0x2202) set is
+// fn6, a long request [sensor, dpiX, dpiY, lod]. The firmware silently drops
+// writes whose LOD byte contradicts the sensor's capabilities, so LOD must
+// carry the sensor's current value when the LOD capability bit is set, and Y
+// must be zero when the DPI_Y capability bit is clear. After the acknowledged
+// write the value is read back (fn5) and the write retried once on mismatch;
+// a readback that fails after the ack is treated as applied (the link may
+// briefly resynchronise). The classic feature (0x2201) set is fn3 with X only.
+func (d *Device) SetDPI(x, y int) error {
 	idx, ext := d.dpiFeature()
 	if idx == 0 {
 		return fmt.Errorf("no adjustable-DPI feature")
 	}
-	var err error
-	if ext {
-		// [sensor, dpiX_hi, dpiX_lo, dpiY_hi, dpiY_lo, lod] — Y must mirror X or
-		// the device zeroes vertical movement / rejects the call.
-		_, err = d.Call(idx, 0x06, 0x00, byte(dpi>>8), byte(dpi&0xFF), byte(dpi>>8), byte(dpi&0xFF), 0x00)
-	} else {
-		_, err = d.Call(idx, 0x03, 0x00, byte(dpi>>8), byte(dpi&0xFF))
+	if !ext {
+		_, err := d.Call(idx, 0x03, 0x00, byte(x>>8), byte(x&0xFF))
+		return err
 	}
-	// Some setters on this device apply without sending a HID++ reply (and the
-	// getters report stale values), so a timeout is not a failure — treat it as
-	// best-effort applied.
-	if err == ErrTimeout {
+	dpiY, lodCap, err := d.sensorCaps(idx)
+	if err != nil {
+		return err
+	}
+	lod := byte(0)
+	if lodCap {
+		p, err := d.Call(idx, 0x05, 0x00)
+		if err != nil {
+			return err
+		}
+		if len(p) < 10 {
+			return ErrShortRead
+		}
+		lod = p[9] // keep the sensor's current lift-off distance
+	}
+	yArg := 0
+	if dpiY {
+		yArg = y
+	}
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err := d.Call(idx, 0x06, 0x00, byte(x>>8), byte(x&0xFF), byte(yArg>>8), byte(yArg&0xFF), lod); err != nil {
+			return err
+		}
+		time.Sleep(150 * time.Millisecond)
+		p, err := d.Call(idx, 0x05, 0x00)
+		if err != nil {
+			return nil // acknowledged; readback unavailable — treat as applied
+		}
+		if len(p) < 7 {
+			return ErrShortRead
+		}
+		if be16(p[1:3]) != x || (dpiY && be16(p[5:7]) != yArg) {
+			lastErr = fmt.Errorf("DPI %d/%d not applied (device reports %d/%d)",
+				x, yArg, be16(p[1:3]), be16(p[5:7]))
+			continue
+		}
 		return nil
 	}
-	return err
+	return lastErr
 }
 
 // extRateHz maps the 0x8061 ExtendedAdjustableReportRate index (0..6) to Hz.
@@ -331,20 +379,34 @@ var legacyRateValues = []struct {
 	{8, 125}, {4, 250}, {2, 500}, {1, 1000},
 }
 
+// rateConnType infers the 0x8061 connection-type byte used by fn0/fn2: a
+// current list containing rates above 1000 Hz can only be the LIGHTSPEED
+// wireless link (USB-wired caps at 1000 Hz); everything else is wired.
+// Querying fn2 without this byte answers for the wired connection, so a
+// wireless rate change looks like it never applied.
+func rateConnType(mask byte) byte {
+	if mask&0x70 != 0 { // bits 4-6 = 2000/4000/8000 Hz
+		return 1 // GamingWireless
+	}
+	return 0 // Wired
+}
+
 // ReportRate reads the current polling rate in Hz, preferring the extended
-// feature 0x8061 (list=fn1 16-bit mask, get=fn2 index) and falling back to the
-// classic 0x8060 (list=fn0 mask, get=fn1 value).
+// feature 0x8061 (list=fn1, get=fn2 with connection type) and falling back to
+// the classic 0x8060 (list=fn0 mask, get=fn1 value).
 func (d *Device) ReportRate() (current int, supported []int, err error) {
 	if f, e := d.FeatureIndex(FeatExtReportRate); e == nil && f.Index != 0 {
+		var mask byte
 		if list, e := d.Call(f.Index, 0x01); e == nil && len(list) >= 2 {
-			mask := be16(list[0:2])
+			// The rate bits live in response byte 1; byte 0 is not a rate byte.
+			mask = list[1]
 			for i, hz := range extRateHz {
 				if mask&(1<<uint(i)) != 0 {
 					supported = append(supported, hz)
 				}
 			}
 		}
-		cur, e := d.Call(f.Index, 0x02)
+		cur, e := d.Call(f.Index, 0x02, rateConnType(mask))
 		if e != nil {
 			return 0, supported, e
 		}
@@ -381,21 +443,48 @@ func (d *Device) ReportRate() (current int, supported []int, err error) {
 }
 
 // SetReportRate sets the polling rate (Hz), preferring extended 0x8061
-// (setReportRate = fn3, takes the index) then classic 0x8060 (fn2, value).
+// (fn3 takes the rate index and applies it to the current connection) then
+// classic 0x8060 (fn2, value). The extended write is verified by reading fn2
+// back with the matching connection type; rates the current connection does
+// not list (USB-wired caps at 1000 Hz) are refused before anything is sent.
 func (d *Device) SetReportRate(hz int) error {
 	if f, e := d.FeatureIndex(FeatExtReportRate); e == nil && f.Index != 0 {
+		idx := -1
 		for i, h := range extRateHz {
 			if h == hz {
-				_, err := d.Call(f.Index, 0x03, byte(i))
-				if err != nil {
-					if cur, _, rerr := d.ReportRate(); rerr == nil && cur == hz {
-						return nil // applied despite a missing ack
-					}
-				}
-				return err
+				idx = i
+				break
 			}
 		}
-		return fmt.Errorf("unsupported report rate %dHz", hz)
+		if idx < 0 {
+			return fmt.Errorf("unsupported report rate %dHz", hz)
+		}
+		conn := byte(0)
+		if list, e := d.Call(f.Index, 0x01); e == nil && len(list) >= 2 {
+			if list[1]&(1<<uint(idx)) == 0 {
+				return fmt.Errorf("%dHz not reachable on the current connection (USB-wired caps at 1000 Hz; 8000 Hz needs LIGHTSPEED wireless)", hz)
+			}
+			conn = rateConnType(list[1])
+		}
+		if _, err := d.Call(f.Index, 0x03, byte(idx)); err != nil {
+			return err
+		}
+		// A rate change can make the wireless link resynchronise, so a read
+		// failure after the ack counts as applied; a differing value does not.
+		time.Sleep(150 * time.Millisecond)
+		cur, e := d.Call(f.Index, 0x02, conn)
+		if e != nil {
+			return nil
+		}
+		if len(cur) >= 1 {
+			if int(cur[0]) == idx {
+				return nil
+			}
+			if int(cur[0]) < len(extRateHz) {
+				return fmt.Errorf("report rate %dHz not applied (device reports %dHz)", hz, extRateHz[cur[0]])
+			}
+		}
+		return fmt.Errorf("report rate %dHz not applied", hz)
 	}
 	f, err := d.FeatureIndex(FeatReportRate)
 	if err != nil || f.Index == 0 {

@@ -529,25 +529,40 @@ func (d *Device) SetProfileReportRateHz(sector, hz int) error {
 }
 
 // ReloadProfile forces the firmware to (re)apply a profile's settings by
-// switching to another enabled profile and back. Requires Onboard mode.
+// switching to another enabled profile and back. Requires Onboard mode. The
+// sector the device was on before the call is restored, so editing a profile
+// never yanks the user onto the edited slot: when the edited sector is the
+// active one the bounce-back reloads its rate immediately; when it is not,
+// the new rate simply loads on the next switch to that sector.
 func (d *Device) ReloadProfile(sector int) error {
 	if err := d.SetOnboardMode(OnboardModeOnboard); err != nil {
 		return err
 	}
+	orig := 0
+	if cur, err := d.CurrentProfileSector(); err == nil {
+		orig = cur
+	}
 	other := 0
 	if profs, err := d.Profiles(); err == nil {
 		for _, p := range profs {
-			if p.Sector != sector && p.Enabled {
+			if p.Sector != sector && p.Sector != orig && p.Enabled {
 				other = p.Sector
 				break
 			}
 		}
 	}
-	if other != 0 {
-		_ = d.SetCurrentProfileSector(other)
-		time.Sleep(120 * time.Millisecond)
+	if other == 0 {
+		return nil // no second enabled profile to bounce through
 	}
-	return d.SetCurrentProfileSector(sector)
+	if err := d.SetCurrentProfileSector(other); err != nil {
+		return err
+	}
+	time.Sleep(120 * time.Millisecond)
+	target := orig
+	if target == 0 {
+		target = sector // unknown previous sector: land on the edited one
+	}
+	return d.SetCurrentProfileSector(target)
 }
 
 // WriteSectorRaw writes a full sector verbatim (the CRC is recomputed over the

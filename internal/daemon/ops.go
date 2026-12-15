@@ -357,10 +357,7 @@ func (d *Daemon) applySoftware(dev *hidpp.Device, sw store.Software) error {
 	if err := dev.SetReportRate(sw.RateHz); err != nil {
 		warns = append(warns, fmt.Sprintf("report rate %d Hz: %v", sw.RateHz, err))
 	}
-	if sw.DPIX != sw.DPIY {
-		warns = append(warns, "firmware requires symmetric DPI in software mode; X used for both axes")
-	}
-	if err := dev.SetDPI(sw.DPIX); err != nil {
+	if err := dev.SetDPI(sw.DPIX, sw.DPIY); err != nil {
 		warns = append(warns, fmt.Sprintf("DPI %d: %v", sw.DPIX, err))
 	}
 	for b, s := range [2]store.AnalogSet{sw.AnalogL, sw.AnalogR} {
@@ -610,11 +607,11 @@ func (d *Daemon) setDPI(x, y int) error {
 	if mode != store.ModeSoftware {
 		return errors.New("live DPI setting requires software mode; in onboard mode edit the profile's resolution instead")
 	}
-	if x != y {
-		return errors.New("this firmware's live DPI setter requires equal X/Y (vertical movement breaks otherwise); independent X/Y lives in onboard profiles")
-	}
 	if x < 100 || x > hidpp.MaxDPI {
 		return fmt.Errorf("DPI %d out of range 100..%d", x, hidpp.MaxDPI)
+	}
+	if y < 100 || y > hidpp.MaxDPI {
+		return fmt.Errorf("DPI Y %d out of range 100..%d", y, hidpp.MaxDPI)
 	}
 	d.mu.Lock()
 	d.cfg.Software.DPIX, d.cfg.Software.DPIY = x, y
@@ -630,7 +627,7 @@ func (d *Daemon) setDPI(x, y int) error {
 	if dev == nil {
 		return nil // stored; the live setter runs on connect
 	}
-	if err := dev.SetDPI(x); err != nil {
+	if err := dev.SetDPI(x, y); err != nil {
 		return err
 	}
 	if di, err := dev.DPI(); err == nil {
