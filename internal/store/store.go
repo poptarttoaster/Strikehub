@@ -40,6 +40,14 @@ type Software struct {
 	AnalogR AnalogSet `json:"analogR"`
 }
 
+// SoftwareProfile is a named, unlimited-count software-mode preset. Without
+// game detection (unavailable under Wayland) profiles are applied manually or
+// as the default; the daemon never claims auto-switching it cannot do.
+type SoftwareProfile struct {
+	Name     string   `json:"name"`
+	Software Software `json:"software"`
+}
+
 // Config is the whole persisted daemon configuration.
 type Config struct {
 	Version        int      `json:"version"`
@@ -48,6 +56,16 @@ type Config struct {
 	DefaultSlot    int      `json:"defaultSlot"` // profile activated on connect / "default desktop"
 	Software       Software `json:"software"`
 	Autostart      bool     `json:"autostart"` // manage ~/.config/autostart entry
+
+	// SoftwareProfiles are user-created software-mode presets (unlimited).
+	SoftwareProfiles []SoftwareProfile `json:"softwareProfiles,omitempty"`
+	// ActiveSoftware indexes SoftwareProfiles (-1 = none active).
+	ActiveSoftware int `json:"activeSoftware"`
+
+	// Locked pins the device to LockedSlot: profile switches are refused
+	// while the lock is on, and reconnects re-activate the locked slot.
+	Locked     bool `json:"locked"`
+	LockedSlot int  `json:"lockedSlot"`
 }
 
 // BackupFile is an exportable snapshot: config plus raw profile sectors.
@@ -121,6 +139,7 @@ func DefaultConfig() *Config {
 		Mode:           ModeOnboard,
 		LastActiveSlot: 1,
 		DefaultSlot:    1,
+		ActiveSoftware: -1,
 		Software: Software{
 			DPIX:    800,
 			DPIY:    800,
@@ -144,7 +163,16 @@ func (c *Config) normalize() {
 	if c.DefaultSlot < 1 {
 		c.DefaultSlot = 1
 	}
+	if c.ActiveSoftware == 0 && len(c.SoftwareProfiles) > 0 {
+		c.ActiveSoftware = -1 // 0 means "unset" in JSON; normalize to none
+	}
+	if c.Locked && c.LockedSlot < 1 {
+		c.LockedSlot = c.DefaultSlot
+	}
 	clampSoftware(&c.Software)
+	for i := range c.SoftwareProfiles {
+		clampSoftware(&c.SoftwareProfiles[i].Software)
+	}
 }
 
 func clampSoftware(s *Software) {

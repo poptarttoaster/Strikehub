@@ -74,22 +74,24 @@ type AnalogView struct {
 
 // Snapshot is the full state document served by GetState (and most mutations).
 type Snapshot struct {
-	Connected    bool            `json:"connected"`
-	Device       *DeviceView     `json:"device,omitempty"`
-	Battery      *BatteryView    `json:"battery,omitempty"`
-	Mode         int             `json:"mode"`
-	ModeName     string          `json:"modeName"`
-	ActiveSlot   int             `json:"activeSlot"`
-	ActiveSector int             `json:"activeSector"`
-	DefaultSlot  int             `json:"defaultSlot"`
-	Profiles     []ProfileView   `json:"profiles"`
-	Live         *LiveView       `json:"live,omitempty"`
-	Analog       *AnalogView     `json:"analog,omitempty"`
-	Software     store.Software  `json:"software"`
-	LastError    string          `json:"lastError,omitempty"`
-	Warning      string          `json:"warning,omitempty"`
-	Tray         bool            `json:"tray"`
-	UptimeSec    int64           `json:"uptimeSec"`
+	Connected        bool                  `json:"connected"`
+	Device           *DeviceView           `json:"device,omitempty"`
+	Battery          *BatteryView          `json:"battery,omitempty"`
+	Mode             int                   `json:"mode"`
+	ModeName         string                `json:"modeName"`
+	ActiveSlot       int                   `json:"activeSlot"`
+	ActiveSector     int                   `json:"activeSector"`
+	DefaultSlot      int                   `json:"defaultSlot"`
+	Locked           lockView              `json:"locked"`
+	SoftwareProfiles []softwareProfileView `json:"softwareProfiles"`
+	Profiles         []ProfileView         `json:"profiles"`
+	Live             *LiveView             `json:"live,omitempty"`
+	Analog           *AnalogView           `json:"analog,omitempty"`
+	Software         store.Software        `json:"software"`
+	LastError        string                `json:"lastError,omitempty"`
+	Warning          string                `json:"warning,omitempty"`
+	Tray             bool                  `json:"tray"`
+	UptimeSec        int64                 `json:"uptimeSec"`
 }
 
 // Snapshot renders the current daemon state.
@@ -98,16 +100,18 @@ func (d *Daemon) Snapshot() Snapshot {
 	defer d.mu.Unlock()
 
 	s := Snapshot{
-		Connected:    d.connected,
-		Mode:         d.cfg.Mode,
-		ModeName:     modeName(d.cfg.Mode),
-		ActiveSlot:   d.activeSlot,
-		ActiveSector: d.activeSector,
-		DefaultSlot:  d.cfg.DefaultSlot,
-		Software:     d.cfg.Software,
-		LastError:    d.lastErr,
-		Tray:         d.trayOK,
-		UptimeSec:    int64(time.Since(d.started).Seconds()),
+		Connected:        d.connected,
+		Mode:             d.cfg.Mode,
+		ModeName:         modeName(d.cfg.Mode),
+		ActiveSlot:       d.activeSlot,
+		ActiveSector:     d.activeSector,
+		DefaultSlot:      d.cfg.DefaultSlot,
+		Locked:           lockView{Enabled: d.cfg.Locked, Slot: d.cfg.LockedSlot},
+		SoftwareProfiles: d.softwareProfileViews(), // caller holds mu
+		Software:         d.cfg.Software,
+		LastError:        d.lastErr,
+		Tray:             d.trayOK,
+		UptimeSec:        int64(time.Since(d.started).Seconds()),
 	}
 	if d.connected {
 		s.Device = &DeviceView{Name: d.name, Firmware: d.firmware}
@@ -282,6 +286,7 @@ func asWarnings(err error) (string, bool) {
 func (d *Daemon) applyPolicy() error {
 	d.mu.Lock()
 	cfgMode, defSlot, sw := d.cfg.Mode, d.cfg.DefaultSlot, d.cfg.Software
+	locked, lockedSlot := d.cfg.Locked, d.cfg.LockedSlot
 	profiles := append([]hidpp.Profile(nil), d.profiles...)
 	d.mu.Unlock()
 
@@ -305,11 +310,16 @@ func (d *Daemon) applyPolicy() error {
 		return d.applySoftware(dev, sw)
 	}
 
-	// Onboard mode: activate the default ("desktop") profile if configured.
-	if defSlot >= 1 {
+	// Onboard mode: activate the default ("desktop") profile if configured;
+	// a persistent lock overrides the default with the pinned slot.
+	target := defSlot
+	if locked && lockedSlot >= 1 {
+		target = lockedSlot
+	}
+	if target >= 1 {
 		sector := 0
 		for _, p := range profiles {
-			if p.Index == defSlot && p.Enabled {
+			if p.Index == target && p.Enabled {
 				sector = p.Sector
 				break
 			}
@@ -320,7 +330,7 @@ func (d *Daemon) applyPolicy() error {
 			d.mu.Unlock()
 			if sector != cur {
 				if err := dev.SetCurrentProfileSector(sector); err != nil {
-					return fmt.Errorf("activate default profile slot %d: %w", defSlot, err)
+					return fmt.Errorf("activate profile slot %d: %w", target, err)
 				}
 				d.mu.Lock()
 				d.activeSector = sector
@@ -696,6 +706,9 @@ func (d *Daemon) slotSector(slot int) (int, error) {
 }
 
 func (d *Daemon) switchProfile(slot int) error {
+	if ls := d.lockedSlot(); ls != 0 && slot != ls {
+		return fmt.Errorf("profile lock is on (pinned to slot %d) — unlock it in StrikeHub to switch", ls)
+	}
 	sector, err := d.slotSector(slot)
 	if err != nil {
 		return err

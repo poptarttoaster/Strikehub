@@ -493,6 +493,90 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		}
 		return map[string]any{"enabled": p.Enabled}, nil
 
+	case "SetDefaultSlot":
+		var p struct {
+			Slot int `json:"slot"`
+		}
+		decode(params, &p)
+		if err := d.setDefaultSlot(p.Slot); err != nil {
+			return nil, err
+		}
+		return d.Snapshot(), nil
+
+	case "SetLock":
+		var p struct {
+			Enabled bool `json:"enabled"`
+			Slot    int  `json:"slot"`
+		}
+		decode(params, &p)
+		if err := d.setLock(p.Enabled, p.Slot); err != nil {
+			return nil, err
+		}
+		return d.Snapshot(), nil
+
+	case "DuplicateProfile":
+		var p struct {
+			Source int `json:"source"`
+			Target int `json:"target"`
+		}
+		decode(params, &p)
+		if err := d.DuplicateProfile(p.Source, p.Target); err != nil {
+			return nil, err
+		}
+		return d.Snapshot(), nil
+
+	case "ExportProfile":
+		var p struct {
+			Slot int `json:"slot"`
+		}
+		decode(params, &p)
+		return d.ExportProfile(p.Slot)
+
+	case "ImportProfile":
+		var p struct {
+			Doc    map[string]any `json:"doc"`
+			Target int            `json:"target"`
+		}
+		decode(params, &p)
+		if err := d.ImportProfile(p.Doc, p.Target); err != nil {
+			return nil, err
+		}
+		return d.Snapshot(), nil
+
+	case "ListSoftwareProfiles":
+		return map[string]any{"profiles": d.listSoftwareProfiles()}, nil
+
+	case "SaveSoftwareProfile":
+		var p struct {
+			Name     string         `json:"name"`
+			Software store.Software `json:"software"`
+		}
+		decode(params, &p)
+		if err := d.saveSoftwareProfile(p.Name, p.Software); err != nil {
+			return nil, err
+		}
+		return d.Snapshot(), nil
+
+	case "DeleteSoftwareProfile":
+		var p struct {
+			Name string `json:"name"`
+		}
+		decode(params, &p)
+		if err := d.deleteSoftwareProfile(p.Name); err != nil {
+			return nil, err
+		}
+		return d.Snapshot(), nil
+
+	case "ApplySoftwareProfile":
+		var p struct {
+			Name string `json:"name"`
+		}
+		decode(params, &p)
+		if err := d.applySoftwareProfile(p.Name); err != nil {
+			return nil, err
+		}
+		return d.Snapshot(), nil
+
 	case "Quit":
 		go d.ShutdownRequested()
 		return map[string]any{"quitting": true}, nil
