@@ -44,13 +44,16 @@ func (f fakeVerifyDevice) CurrentProfileSector() (int, error) { return f.sector,
 
 // matchingSoftware returns the desired settings the fake below reports, so
 // a fully-matching verdict is the baseline every failure test deviates from.
+// Rapid-off is deliberately absent from the baseline: this firmware has no
+// verified off encoding (review M6), so the rapid-off convention has its own
+// dedicated test below.
 func matchingSoftware() store.Software {
 	return store.Software{
 		DPIX:    800,
 		DPIY:    600,
 		RateHz:  1000,
 		AnalogL: store.AnalogSet{Actuation: 2, Rapid: 3, Haptics: 1},
-		AnalogR: store.AnalogSet{Actuation: 2, Rapid: 0, RapidOff: true, Haptics: 0},
+		AnalogR: store.AnalogSet{Actuation: 2, Rapid: 4, Haptics: 0},
 	}
 }
 
@@ -63,7 +66,7 @@ func matchingFake() fakeVerifyDevice {
 		rate:    1000,
 		analog: [2]hidpp.AnalogConfig{
 			0: {Actuation: 2, RapidTrigger: 3, Haptics: 1},
-			1: {Actuation: 2, RapidTrigger: 0, Haptics: 0}, // level 0 == rapid-off
+			1: {Actuation: 2, RapidTrigger: 4, Haptics: 0},
 		},
 	}
 }
@@ -171,6 +174,37 @@ func TestVerifyAppliedUnsupportedNeverBlocks(t *testing.T) {
 	}
 	if len(v.Unsupported) < 4 { // mode + rate + 2 analog buttons
 		t.Errorf("want the unsupported features bucketed, got %+v", v.Unsupported)
+	}
+}
+
+// TestVerifyAppliedRapidOffUnsupported pins review M6: a desired rapid-off
+// is never a mismatch and never blocks confirmation. This firmware has no
+// verified encoding for rapid trigger Off (the level-0 write is rejected —
+// hardware evidence in docs/reliability-pass.md section 6), so the field is
+// bucketed unsupported whatever level the device reports: the older saved
+// settings with RapidOff=true cannot churn the retry engine.
+func TestVerifyAppliedRapidOffUnsupported(t *testing.T) {
+	for _, level := range []int{0, 1, 5} {
+		sw := matchingSoftware()
+		sw.AnalogR = store.AnalogSet{Actuation: 2, RapidOff: true, Haptics: 0}
+		f := matchingFake()
+		f.analog[1] = hidpp.AnalogConfig{Actuation: 2, RapidTrigger: level, Haptics: 0}
+		v := verifyAppliedOn(f, store.ModeSoftware, sw, 0, false, 0, nil)
+		if !v.confirmed() {
+			t.Errorf("rapid-off at device level %d must not block confirmation: %+v", level, v)
+		}
+		if len(v.Mismatched) != 0 {
+			t.Errorf("rapid-off must never be a mismatch (level %d): %+v", level, v.Mismatched)
+		}
+		found := false
+		for _, s := range v.Unsupported {
+			if strings.Contains(s, "button 1 rapid-off not supported by this firmware") {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("rapid-off must be bucketed unsupported (level %d): %+v", level, v.Unsupported)
+		}
 	}
 }
 
@@ -370,16 +404,17 @@ func TestAnalogReadbackProblem(t *testing.T) {
 			t.Errorf("want the actuation mismatch reported, got %q", why)
 		}
 	})
-	t.Run("rapid-off convention", func(t *testing.T) {
+	t.Run("rapid-off not compared", func(t *testing.T) {
+		// Review M6: rapid trigger Off has no verified encoding on this
+		// firmware, so the read-back never compares the rapid level —
+		// any device level confirms the rest of the set, and the off
+		// request cannot churn the retry engine.
 		off := store.AnalogSet{Actuation: 2, RapidOff: true, Haptics: 0}
-		a := hidpp.AnalogConfig{Actuation: 2, RapidTrigger: 0, Haptics: 0} // level 0 == off
-		if why := analogReadbackProblem(1, off, a, true, nil); why != "" {
-			t.Errorf("level 0 must confirm rapid-off, got %q", why)
-		}
-		lit := hidpp.AnalogConfig{Actuation: 2, RapidTrigger: 2, Haptics: 0}
-		why := analogReadbackProblem(1, off, lit, true, nil)
-		if !strings.Contains(why, "rapid-off not confirmed") {
-			t.Errorf("non-zero level must fail rapid-off confirmation, got %q", why)
+		for _, level := range []int{0, 2, 5} {
+			a := hidpp.AnalogConfig{Actuation: 2, RapidTrigger: level, Haptics: 0}
+			if why := analogReadbackProblem(1, off, a, true, nil); why != "" {
+				t.Errorf("device level %d must not block confirmation of the rest, got %q", level, why)
+			}
 		}
 	})
 }

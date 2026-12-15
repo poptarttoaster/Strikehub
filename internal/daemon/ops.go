@@ -155,11 +155,12 @@ func (d *Daemon) Snapshot() Snapshot {
 
 // analogView maps a device read-back to the logical view used by the UI.
 //
-// Rapid-off round-trip: the writer side (applyAnalogSet) encodes "rapid
-// trigger off" as logical level 0, because this firmware has no confirmed
-// distinct encoding for off. The reader must therefore map level 0 back to
-// RapidOff=true — otherwise the checkbox never reflects the device state
-// (the old reader always reported false while the writer wrote 0).
+// The level-0 → RapidOff mapping is kept for display: this firmware has no
+// verified "off" encoding (review M6), so applyAnalogSet never writes level
+// 0 and the device does not report it through the analog feature — a 0
+// read-back can only come from state set outside StrikeHub. Mapping it keeps
+// such a state renderable (and the checkbox consistent with it) instead of
+// showing a bogus level.
 func analogView(a hidpp.AnalogConfig, ok bool) AnalogSetView {
 	if !ok {
 		return AnalogSetView{}
@@ -544,10 +545,14 @@ func verifyAppliedOn(dev verifyDevice, mode int, sw store.Software, defSlot int,
 			if a.Actuation != s.Actuation {
 				v.Mismatched = append(v.Mismatched, fmt.Sprintf("button %d actuation is %d, wanted %d", b, a.Actuation, s.Actuation))
 			}
-			switch {
-			case s.RapidOff && a.RapidTrigger != 0:
-				v.Mismatched = append(v.Mismatched, fmt.Sprintf("button %d rapid-off not confirmed (device reports level %d)", b, a.RapidTrigger))
-			case !s.RapidOff && a.RapidTrigger != s.Rapid:
+			if s.RapidOff {
+				// Rapid trigger Off has no verified wire encoding on this
+				// firmware (review M6): the device cannot express "off"
+				// through the analog feature, so there is nothing to
+				// compare — bucketed unsupported (logged, never blocks
+				// confirmation, never retried) whatever level it reports.
+				v.Unsupported = append(v.Unsupported, fmt.Sprintf("button %d rapid-off not supported by this firmware", b))
+			} else if a.RapidTrigger != s.Rapid {
 				v.Mismatched = append(v.Mismatched, fmt.Sprintf("button %d rapid trigger is %d, wanted %d", b, a.RapidTrigger, s.Rapid))
 			}
 			if a.Haptics != s.Haptics {
@@ -636,20 +641,21 @@ func rateInList(list []int, hz int) bool {
 }
 
 // applyAnalogSet writes one button's analog settings, returning warnings for
-// encodings the firmware has not confirmed (rapid-off, haptics-off).
+// encodings the firmware has not confirmed. Rapid trigger Off has no verified
+// wire encoding on this firmware — the level-0 write is rejected by the
+// device (hardware evidence: docs/reliability-pass.md section 6) — so the
+// rapid write is skipped entirely rather than sent and retried (review M6).
+// Older saved settings with RapidOff load and apply fine: the off request is
+// ignored, and the other analog settings still apply.
 func applyAnalogSet(dev *hidpp.Device, b int, s store.AnalogSet) []string {
 	var warns []string
 	if err := dev.SetActuation(b, s.Actuation); err != nil {
 		warns = append(warns, fmt.Sprintf("button %d actuation: %v", b, err))
 	}
-	if s.RapidOff {
-		// "Rapid trigger off" has no confirmed wire encoding on this
-		// firmware; try logical 0 and fall back to leaving it unchanged.
-		if err := dev.SetRapidTrigger(b, 0); err != nil {
-			warns = append(warns, fmt.Sprintf("button %d rapid-off encoding unverified (%v); unchanged", b, err))
+	if !s.RapidOff {
+		if err := dev.SetRapidTrigger(b, s.Rapid); err != nil {
+			warns = append(warns, fmt.Sprintf("button %d rapid trigger: %v", b, err))
 		}
-	} else if err := dev.SetRapidTrigger(b, s.Rapid); err != nil {
-		warns = append(warns, fmt.Sprintf("button %d rapid trigger: %v", b, err))
 	}
 	if err := dev.SetHaptics(b, s.Haptics); err != nil {
 		warns = append(warns, fmt.Sprintf("button %d haptics: %v", b, err))
@@ -895,16 +901,16 @@ func analogReadbackProblem(button int, s store.AnalogSet, a hidpp.AnalogConfig, 
 }
 
 // verifyAnalogSetOn compares one button's read-back against the desired set,
-// using the same rapid-off convention as the writer (level 0 == off).
+// using the same rapid-off convention as the writer: rapid trigger Off is not
+// compared at all. This firmware has no verified encoding for off (review
+// M6), so the writer never sends one and the read-back's rapid level never
+// blocks confirmation — the off request stays ignored, like on the wire.
 func verifyAnalogSetOn(b int, a hidpp.AnalogConfig, s store.AnalogSet) []string {
 	var problems []string
 	if a.Actuation != s.Actuation {
 		problems = append(problems, fmt.Sprintf("button %d actuation read-back %d, wanted %d", b, a.Actuation, s.Actuation))
 	}
-	switch {
-	case s.RapidOff && a.RapidTrigger != 0:
-		problems = append(problems, fmt.Sprintf("button %d rapid-off not confirmed (device reports level %d)", b, a.RapidTrigger))
-	case !s.RapidOff && a.RapidTrigger != s.Rapid:
+	if !s.RapidOff && a.RapidTrigger != s.Rapid {
 		problems = append(problems, fmt.Sprintf("button %d rapid trigger read-back %d, wanted %d", b, a.RapidTrigger, s.Rapid))
 	}
 	if a.Haptics != s.Haptics {

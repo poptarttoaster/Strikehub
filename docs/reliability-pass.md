@@ -161,6 +161,13 @@ not yet identified; until then rapid-off is non-functional, and the daemon
 correctly reports it as unconfirmed rather than applied. Identifying the
 correct encoding is future work.
 
+**Amendment (review M6).** The warn-and-retry approach recorded above is
+superseded: retrying a known-rejected level-0 command has no prospect of
+success and only burns the retry budget. See the M6 entry under "Second
+review pass" — rapid-off is now treated as unsupported on this firmware
+(never sent, never retried), and the replacement encoding stays pending
+physical evidence.
+
 ### 7. Stop discarding JSON decoding errors — DONE
 
 **Fix.** Daemon-side `decode()` uses `bytes.Reader` + `dec.More()` and
@@ -1236,6 +1243,97 @@ for the wireless topology: the installed vendor-wide rule's ACL on hidraw11
 comes from the receiver's USB ancestor). The user's deliberate 1 kHz
 polling setting is untouched: no code path or test in this change reads,
 logs or writes it.
+
+---
+
+### M6. Rapid Trigger Off sends a known-rejected command and retries it — FIXED
+
+**Status: confirmed at `c385d23`, still applies at `00e2e5d`.** The author
+hardware evidence (this doc: section 6, hardware checklist item 1) records
+`SetRapidTrigger(level 0)` timing out on every attempt, the device staying at
+level 1, and a level-1 write in the same session succeeding. At the reviewed
+commit `applyAnalogSet` (internal/daemon/ops.go:640–658) still sent
+`SetRapidTrigger(b, 0)` for a rapid-off request and appended an
+"encoding unverified" warning on failure; the warning flowed
+`warningsError` → `applyPolicyTrackedHeld` (ops.go:407–408) → `notePending`
+→ the monitor loop's `retryPending`, re-applying up to `maxPendingAttempts`
+(20) times — the hardware run showed exactly that churn (6 attempts before
+the change was reverted). The verification side compounds it:
+`verifyAppliedOn` (ops.go:547–552) bucketed an off request against a
+non-zero device level as `Mismatched`, and `verifyAnalogSetOn`
+(ops.go:904–909) applied the same "level 0 == off" convention on the
+`setAnalog` API path, so a device that can never express off kept the change
+permanently unconfirmed. The code was unchanged since the reviewed commit, so
+the finding applies as written. This entry supersedes section 6's earlier
+"warn/retry correct" position: retrying a known-rejected command has no
+prospect of success and only burns the retry budget.
+
+**Fix — never send the rejected command, guess nothing.** Per the acceptance
+criteria:
+
+- **Writer.** `applyAnalogSet` (ops.go:650–664) skips the rapid write
+  entirely when `RapidOff`: no wire command, no warning, no path into
+  `notePending`. Actuation and haptics still apply, and the device's rapid
+  level stays where it is. No replacement encoding is invented — the
+  substitute stays pending physical evidence (see Remaining limitation).
+- **Verification.** `verifyAppliedOn` (ops.go:548–556) buckets a desired
+  rapid-off as `Unsupported` ("button %d rapid-off not supported by this
+  firmware") whatever level the device reports: logged only (ops.go:419–421),
+  never a mismatch, never blocks confirmation. `verifyAnalogSetOn`
+  (ops.go:903–921) drops the rapid comparison entirely for off requests — any
+  device level confirms the rest of the set, mirroring the writer's
+  "off stays ignored" behavior on the wire.
+- **UI.** The rapid-trigger checkbox is display-only (`c.rtCheck.Disable()`,
+  internal/ui/haptics.go:74–83) with a visible note in the rapid-trigger
+  group ("Rapid trigger Off is not supported by this firmware — the level
+  stays at the selected value.", haptics.go:131–146), and the settings tab's
+  unsupported-features list (internal/ui/settings.go:140) names it.
+  `analogView` (ops.go:156–168) keeps the level-0 → RapidOff mapping for
+  display: state set outside StrikeHub stays renderable and the checkbox
+  stays consistent with it.
+- **Older saved settings.** A pre-M6 config with `RapidOff=true` loads
+  unchanged; at apply time the off request is ignored (no wire command, no
+  warning, no pending churn) and every other desired setting still applies
+  and confirms. The stored shape is preserved, so an older config and a
+  newer one agree.
+
+**Test result.** Hermetic, no hardware and no device nodes:
+`internal/daemon/rapidoff_test.go` stands a socket-pair fake on the wire
+that speaks the software-mode protocol (IRoot feature lookup, classic DPI
+0x2201, classic report rate 0x8060, analog buttons 0x1B0C) and refuses a
+level-0 rapid write the way the tested firmware does.
+`TestApplyAnalogSetRapidOffSkipsWire` (rapidoff_test.go:222): a rapid-off
+apply produces zero warnings, zero level-0 writes on the wire, exactly the
+actuation and haptics sets, and the device's rapid level untouched.
+`TestApplyAnalogSetRapidOnWritesLevel` (:262): the verified rapid-on path
+still writes the requested level — skipping off does not disable rapid
+trigger. `TestLegacyRapidOffApplyNoRetryChurn` (:304): through the real
+apply engine, an older saved config with `RapidOff=true` applies cleanly —
+no pending state, no retry attempts, DPI/rate/actuation/haptics all written
+and confirmed, no rejected command on the wire.
+`TestSetAnalogRapidOffStoresWithoutPending` (:374): the live `setAnalog`
+setter stores the off request's shape, writes the other analog settings, and
+confirms without pending churn. `verify_test.go`: the pure-match baseline
+moves off the rapid-off convention (`matchingSoftware`/`matchingFake`,
+:47–69); the new `TestVerifyAppliedRapidOffUnsupported` (:186) pins device
+levels 0/1/5 → confirmed, no mismatch, Unsupported entry; the
+`TestAnalogReadbackProblem` subtest (:407) is rewritten for the new
+convention (any level confirms the rest). `TestAnalogViewRapidOff`
+(pending_test.go:144–160) stays unchanged and green — the display mapping is
+deliberately preserved.
+
+`gofmt` clean on the touched files; `git diff --check`, `go build ./...`,
+`go vet ./...`, `go test ./...` and `go test -race ./...` green; both native
+builds compile to `/tmp/opencode/m6-check/` — not installed, not run against
+the live setup.
+
+**Remaining limitation.** No physical-device claims: the fake-device results
+above are protocol-level, and the live mouse was not touched by this change.
+The replacement encoding for Rapid Trigger Off stays pending physical
+evidence — no wire command or device ID is guessed; a genuine off would need
+a separate mechanism that is not yet identified (this doc: section 6,
+Limitation). The user's deliberate 1 kHz polling setting is untouched: no
+code path or test in this change reads, logs or writes it.
 
 ---
 

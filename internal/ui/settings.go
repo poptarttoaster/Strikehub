@@ -137,6 +137,7 @@ func (a *App) buildSettings() fyne.CanvasObject {
 		"✖ Lift-off distance — not exposed by this device's firmware",
 		"✖ Gaming surface mode — not exposed",
 		"✖ Wheel tilt assignment — not exposed",
+		"✖ Rapid trigger Off — no verified encoding on this firmware (the level-0 write is rejected); levels 1–5 apply",
 		"✖ BHOP (bunny-hop) tuning — not part of the verified protocol",
 		"✖ Separate wired vs wireless rate values — single rate control; USB-wired automatically caps at 1000 Hz",
 		"✖ Automatic game-profile switching — Wayland forbids detecting other applications' windows",

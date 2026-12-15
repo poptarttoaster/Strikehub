@@ -71,23 +71,16 @@ func (a *App) buildAnalogCtrls(side int) *analogCtrls {
 		setText(c.rtVal, fmt.Sprintf("%d", int(v)))
 		a.scheduleAnalog(c)
 	}
+	// The rapid-trigger toggle is display-only: "Rapid trigger Off" has no
+	// verified wire encoding on this firmware (review M6 — the level-0
+	// write is rejected by the device), so the checkbox cannot be operated
+	// and the rejected command can never be sent, not even from a stale
+	// widget state. The snapshot sync (applyAnalogSet) keeps the checkbox
+	// reflecting the device state; scheduleAnalog therefore reports
+	// rapid-on. A visible note in the rapid-trigger group explains why.
 	c.rtCheck = widget.NewCheck("", nil)
 	c.rtCheck.SetChecked(true)
-	c.rtCheck.OnChanged = func(on bool) {
-		if a.syncingActive() {
-			return
-		}
-		a.userTouch()
-		if on {
-			c.rtSlider.Enable()
-			c.rtVal.Color = rgb(accent)
-		} else {
-			c.rtSlider.Disable()
-			c.rtVal.Color = rgb(textMuted)
-		}
-		c.rtVal.Refresh()
-		a.scheduleAnalog(c)
-	}
+	c.rtCheck.Disable()
 
 	c.hapVal = newValueReadout()
 	c.hapSlider = newAccentSlider(0, 6)
@@ -136,7 +129,14 @@ func settingGroup(captionText string, right fyne.CanvasObject, body fyne.CanvasO
 }
 
 func (a *App) analogCard(c *analogCtrls, title string) fyne.CanvasObject {
-	rtBody := container.NewBorder(nil, nil, c.rtCheck, nil, c.rtSlider)
+	rtRow := container.NewBorder(nil, nil, c.rtCheck, nil, c.rtSlider)
+	// Review M6: rapid trigger Off has no verified wire encoding on this
+	// firmware, so the toggle is display-only — say so visibly instead of
+	// offering a control that cannot work.
+	rtOffNote := wrapText(widget.NewLabel(
+		"Rapid trigger Off is not supported by this firmware — the level stays at the selected value."))
+	rtOffNote.TextStyle = fyne.TextStyle{Italic: true}
+	rtBody := container.NewVBox(rtRow, layoutGap(2), rtOffNote)
 	return panel(title, "", container.NewVBox(
 		settingGroup("Actuation point", c.actVal, c.actSlider),
 		layoutGap(4),
