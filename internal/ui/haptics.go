@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -10,7 +11,10 @@ import (
 )
 
 // buildHaptics is the analog-click editor: actuation point, rapid trigger and
-// click haptics for the left and right Superstrike buttons.
+// click haptics for the left and right Superstrike buttons. The two buttons
+// sit side by side; each card stacks the three settings as parallel groups —
+// an uppercase caption with a large accent readout on the right, slider
+// body underneath — separated by thin rules.
 func (a *App) buildHaptics() fyne.CanvasObject {
 	a.updaters = append(a.updaters, a.updateHaptics)
 
@@ -20,27 +24,29 @@ func (a *App) buildHaptics() fyne.CanvasObject {
 	a.anaDe[1] = newDebouncer(debounceDelay)
 	a.anaL = a.buildAnalogCtrls(0)
 	a.anaR = a.buildAnalogCtrls(1)
-	a.anaBox = container.NewVBox(
-		a.analogCard(a.anaL, "Left click"),
-		a.analogCard(a.anaR, "Right click"),
-	)
 
-	capsNote := widget.NewLabel("Ranges are read from the device's analog-button feature (0x1B0C): " +
-		"actuation 1–10, rapid trigger 1–5, click haptics 0–6 (0 = Off). " +
-		"Changes apply live and persist in the active onboard profile.")
+	capsNote := wrapText(widget.NewLabel(
+		"Ranges are read from the device's analog-button feature (0x1B0C): " +
+			"actuation 1–10, rapid trigger 1–5, click haptics 0–6 (0 = Off). " +
+			"Changes apply live and persist in the active onboard profile."))
 	capsNote.TextStyle = fyne.TextStyle{Italic: true}
-	capsNote.Wrapping = fyne.TextWrapWord
 
-	section := panel("Superstrike analog click", "",
-		container.NewVBox(a.anaHint, a.anaBox, capsNote))
-	return container.NewVScroll(container.NewPadded(section))
+	return container.NewVScroll(container.NewPadded(container.NewVBox(
+		a.anaHint,
+		layoutGap(10),
+		container.NewGridWithColumns(2,
+			container.NewPadded(a.analogCard(a.anaL, "Left click")),
+			container.NewPadded(a.analogCard(a.anaR, "Right click")),
+		),
+		layoutGap(14),
+		capsNote,
+	)))
 }
 
 func (a *App) buildAnalogCtrls(side int) *analogCtrls {
 	c := &analogCtrls{side: side}
 
-	c.actVal = canvas.NewText("—", rgb(accent))
-	c.actVal.TextSize = 15
+	c.actVal = newValueReadout()
 	c.actSlider = widget.NewSlider(1, 10)
 	c.actSlider.Step = 1
 	c.actSlider.SetValue(5)
@@ -53,8 +59,7 @@ func (a *App) buildAnalogCtrls(side int) *analogCtrls {
 		a.scheduleAnalog(c)
 	}
 
-	c.rtVal = canvas.NewText("—", rgb(accent))
-	c.rtVal.TextSize = 15
+	c.rtVal = newValueReadout()
 	c.rtSlider = widget.NewSlider(1, 5)
 	c.rtSlider.Step = 1
 	c.rtSlider.SetValue(2)
@@ -66,7 +71,7 @@ func (a *App) buildAnalogCtrls(side int) *analogCtrls {
 		setText(c.rtVal, fmt.Sprintf("%d", int(v)))
 		a.scheduleAnalog(c)
 	}
-	c.rtCheck = widget.NewCheck("Rapid trigger", nil)
+	c.rtCheck = widget.NewCheck("", nil)
 	c.rtCheck.SetChecked(true)
 	c.rtCheck.OnChanged = func(on bool) {
 		if a.syncingActive() {
@@ -75,14 +80,16 @@ func (a *App) buildAnalogCtrls(side int) *analogCtrls {
 		a.userTouch()
 		if on {
 			c.rtSlider.Enable()
+			c.rtVal.Color = rgb(accent)
 		} else {
 			c.rtSlider.Disable()
+			c.rtVal.Color = rgb(textMuted)
 		}
+		c.rtVal.Refresh()
 		a.scheduleAnalog(c)
 	}
 
-	c.hapVal = canvas.NewText("—", rgb(accent))
-	c.hapVal.TextSize = 15
+	c.hapVal = newValueReadout()
 	c.hapSlider = widget.NewSlider(0, 6)
 	c.hapSlider.Step = 1
 	c.hapSlider.SetValue(3)
@@ -91,28 +98,55 @@ func (a *App) buildAnalogCtrls(side int) *analogCtrls {
 			return
 		}
 		a.userTouch()
-		setText(c.hapVal, hapText(int(v)))
+		setHapVal(c.hapVal, int(v))
 		a.scheduleAnalog(c)
 	}
 	return c
 }
 
-func hapText(v int) string {
+// newValueReadout is the large accent-colored value shown at the right end of
+// a setting-group caption row.
+func newValueReadout() *canvas.Text {
+	t := canvas.NewText("—", rgb(accent))
+	t.TextSize = 18
+	t.TextStyle = fyne.TextStyle{Bold: true}
+	return t
+}
+
+// setHapVal updates the haptics readout: "Off" in muted gray at level 0, the
+// level number in accent otherwise.
+func setHapVal(t *canvas.Text, v int) {
 	if v <= 0 {
-		return "Off"
+		t.Color = rgb(textMuted)
+		setText(t, "Off")
+		return
 	}
-	return fmt.Sprintf("Level %d", v)
+	t.Color = rgb(accent)
+	setText(t, fmt.Sprintf("%d", v))
+}
+
+// settingGroup lays out one analog setting: an uppercase caption with a
+// right-aligned readout or toggle, and the slider body underneath.
+func settingGroup(captionText string, right fyne.CanvasObject, body fyne.CanvasObject) fyne.CanvasObject {
+	cap := canvas.NewText(strings.ToUpper(captionText), rgb(textMuted))
+	cap.TextSize = 10
+	cap.TextStyle = fyne.TextStyle{Bold: true}
+	head := container.NewBorder(nil, nil, cap, right)
+	return container.NewVBox(layoutGap(4), head, layoutGap(8), body)
 }
 
 func (a *App) analogCard(c *analogCtrls, title string) fyne.CanvasObject {
+	rtBody := container.NewBorder(nil, nil, c.rtCheck, nil, c.rtSlider)
 	return panel(title, "", container.NewVBox(
-		container.NewBorder(nil, nil, widget.NewLabel("Actuation point"), nil,
-			container.NewVBox(c.actSlider, c.actVal)),
-		c.rtCheck,
-		container.NewBorder(nil, nil, widget.NewLabel("Min rapid trigger"), nil,
-			container.NewVBox(c.rtSlider, c.rtVal)),
-		container.NewBorder(nil, nil, widget.NewLabel("Click haptics"), nil,
-			container.NewVBox(c.hapSlider, c.hapVal)),
+		settingGroup("Actuation point", c.actVal, c.actSlider),
+		layoutGap(4),
+		widget.NewSeparator(),
+		layoutGap(4),
+		settingGroup("Rapid trigger", c.rtVal, rtBody),
+		layoutGap(4),
+		widget.NewSeparator(),
+		layoutGap(4),
+		settingGroup("Click haptics", c.hapVal, c.hapSlider),
 	))
 }
 
@@ -196,10 +230,12 @@ func (a *App) applyAnalogSet(c *analogCtrls, set analogSetView) {
 	}
 	if set.RapidOff {
 		c.rtSlider.Disable()
+		c.rtVal.Color = rgb(textMuted)
 	} else {
 		c.rtSlider.Enable()
+		c.rtVal.Color = rgb(accent)
 	}
 	setText(c.actVal, fmt.Sprintf("%d", set.Actuation))
 	setText(c.rtVal, fmt.Sprintf("%d", set.Rapid))
-	setText(c.hapVal, hapText(set.Haptics))
+	setHapVal(c.hapVal, set.Haptics)
 }
