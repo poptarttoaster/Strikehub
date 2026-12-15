@@ -7,11 +7,11 @@
 // unmaps the window) is converted into "hidden without a taskbar entry".
 //
 // Fyne/GLFW exposes no minimize callback, so a private X connection polls the
-// window's _NET_WM_STATE and re-asserts SKIP_TASKBAR when the WM iconifies it.
-// libX11's format-32 atom encoding is verified (see probe6/interop.c): the wire
-// format is 4-byte-dense, XChangeProperty reads nelements *longs* (so the Go
-// side must pass an Atom[]/long[] with an 8-byte stride), and XGetWindowProperty
-// returns an Atom* (8-byte stride) array that we decode per entry.
+// window's _NET_WM_STATE and, when the WM iconifies it, adds SKIP_TASKBAR.
+// State changes must be delivered as EWMH _NET_WM_STATE ClientMessages: KWin
+// (Wayland) ignores a raw XChangeProperty on _NET_WM_STATE for taskbar
+// purposes. Reading still decodes libX11's format-32 Atom* (8-byte stride)
+// array per entry (wire format verified in probe6/interop.c).
 package ui
 
 /*
@@ -19,6 +19,29 @@ package ui
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
 #include <stdlib.h>
+#include <string.h>
+
+// sh_send_state delivers an EWMH _NET_WM_STATE change as a ClientMessage sent
+// to the root window. KWin (Wayland) only updates its taskbar model for state
+// changes sent this way; a raw XChangeProperty on _NET_WM_STATE is silently
+// ignored for taskbar purposes. action: 1 = add, 0 = remove, 2 = toggle.
+static void sh_send_state(Display *dpy, Window win, Atom state, long action,
+			  Atom atom) {
+	XClientMessageEvent ev;
+	memset(&ev, 0, sizeof(ev));
+	ev.type = ClientMessage;
+	ev.window = win;
+	ev.message_type = state;
+	ev.format = 32;
+	ev.data.l[0] = action;
+	ev.data.l[1] = (long)atom;
+	ev.data.l[2] = 0;
+	ev.data.l[3] = 1; // source indication: the window's own application
+	ev.data.l[4] = CurrentTime;
+	XSendEvent(dpy, DefaultRootWindow(dpy), False,
+		   SubstructureNotifyMask | SubstructureRedirectMask, (XEvent *)&ev);
+	XFlush(dpy);
+}
 */
 import "C"
 
@@ -95,24 +118,21 @@ func xIntern(dpy *C.Display, s string) C.Atom {
 
 // reveal clears SKIP_TASKBAR and HIDDEN so the taskbar entry returns and the WM
 // de-iconifies the window. The caller is responsible for mapping and focusing.
+// The removals go out as EWMH ClientMessages so KWin actually acts on them.
 func (x *xctl) reveal() {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if x.closed {
 		return
 	}
-	var out []C.Atom
-	for _, a := range x.atoms() {
-		if a != x.skipAt && a != x.hiddenAt {
-			out = append(out, a)
-		}
-	}
-	x.setAtoms(out)
+	C.sh_send_state(x.dpy, x.win, x.stateAt, 0, x.skipAt)
+	C.sh_send_state(x.dpy, x.win, x.stateAt, 0, x.hiddenAt)
 }
 
 // watch polls _NET_WM_STATE; when the WM iconifies the window (HIDDEN set) it
-// re-asserts SKIP_TASKBAR — a plain iconified window keeps its taskbar button,
-// so the button only disappears once SKIP_TASKBAR is set — then calls onHidden.
+// adds SKIP_TASKBAR via an EWMH ClientMessage — a plain iconified window keeps
+// its taskbar button, so the button only disappears once SKIP_TASKBAR is set —
+// then calls onHidden.
 func (x *xctl) watch() {
 	t := time.NewTicker(50 * time.Millisecond)
 	defer t.Stop()
@@ -129,7 +149,7 @@ func (x *xctl) watch() {
 		}
 		need := x.hasAtom(x.hiddenAt) && !x.hasAtom(x.skipAt)
 		if need {
-			x.setAtoms(append(x.atoms(), x.skipAt))
+			C.sh_send_state(x.dpy, x.win, x.stateAt, 1, x.skipAt)
 		}
 		x.mu.Unlock()
 		if need && x.onHidden != nil {
@@ -231,17 +251,4 @@ func (x *xctl) hasAtom(a C.Atom) bool {
 		}
 	}
 	return false
-}
-
-// setAtoms replaces _NET_WM_STATE. XChangeProperty reads nelements *longs*, so
-// passing the Atom[] directly (8-byte stride) is correct; libX11 writes each
-// atom to the wire as a 4-byte value.
-func (x *xctl) setAtoms(atoms []C.Atom) {
-	var ptr unsafe.Pointer
-	if len(atoms) > 0 {
-		ptr = unsafe.Pointer(unsafe.SliceData(atoms))
-	}
-	C.XChangeProperty(x.dpy, x.win, x.stateAt, C.XA_ATOM, 32, C.PropModeReplace,
-		(*C.uchar)(ptr), C.int(len(atoms)))
-	C.XFlush(x.dpy)
 }
