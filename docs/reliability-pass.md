@@ -838,6 +838,87 @@ exit code).
 
 ---
 
+### M2. Failed read-back can get marked confirmed — FIXED
+
+**Status: confirmed at `c385d23`, still applies at `b23029e`.** H1/H2/H3
+did not touch the verification paths, so the reviewed lines still hold:
+
+- `applyPolicyTracked` cleared pending whenever `verifyApplied` returned
+  an empty mismatch list — and `verifyAppliedOn` **skipped every getter
+  that failed** (`err == nil && …`), so a device that answered nothing at
+  all was "confirmed".
+- The three direct setters (`setAnalog`, `setDPI`, `setRate`) each
+  guarded their read-back with `if … err == nil` and returned without
+  marking anything pending when the read failed after a successful write
+  acknowledgement.
+- DPI verification compared **X only** (`sw.DPIX`), even though the
+  extended DPI feature (0x2202) exposes Y — a Y-only failure was never
+  caught.
+
+**Implemented fix.** Four-state verification, per the acceptance
+criteria:
+
+- New `verifyVerdict` buckets every checked field: `Mismatched` (device
+  disagrees), `Unreadable` (getter failed — **not confirmable now**),
+  `Unsupported` (device lacks the feature — nothing to confirm).
+  `confirmed()` requires zero mismatches **and** zero unreadable fields;
+  unsupported never blocks confirmation.
+- New `hidpp.ErrUnsupported` sentinel: the feature-missing errors
+  (ANALOG_BUTTONS, OnboardProfiles, adjustable-DPI, report-rate) are
+  wrapped with it, so verification can tell "the device cannot do this"
+  from "the read failed right now". Original message texts are preserved
+  (sentinel appended).
+- `verifyAppliedOn` rewritten to bucket every getter: mode, DPI X **and
+  Y** (Y compared only where `CurrentDPIXY` reports the DPI_Y capability
+  bit set; unexposed Y is bucketed unsupported, never a mismatch), rate,
+  both analog buttons, and the onboard active-sector check.
+- `applyPolicyTracked`: unreadable fields keep the settings pending
+  (retry engine re-applies and re-verifies; the existing attempt ceiling
+  still bounds it); unsupported fields are logged only. A device that
+  vanishes mid-verification yields an unreadable verdict — offline is
+  never confirmation.
+- New `hidpp.Device.CurrentDPIXY()` reads X and Y (Y only with the
+  capability bit; X word and its zero-fallback follow `CurrentDPI`
+  exactly; a capability-read failure fails the whole read rather than
+  guessing).
+- Direct setters: `setDPI` and `setRate` now route their read-back
+  through seam functions (`verifyDPIAfterSet` / `verifyRateAfterSet`,
+  small `dpiReader`/`rateReader` interfaces in the established
+  `sectorDevice` style) — a failed read after a successful
+  acknowledgement marks the change pending ("acknowledged but read-back
+  failed"), and `setDPI` compares Y where exposed. `setAnalog` routes
+  its read-back through `analogReadbackProblem`: a failed read appends
+  "read-back failed after set" instead of passing silently.
+
+**Test result.** `internal/daemon/verify_test.go` (hermetic; fake
+`verifyDevice`/`dpiReader`/`rateReader`, no hardware, no real device
+nodes): all-match confirms; every-getter-fails stays unconfirmed with no
+invented mismatches (5 unreadable fields); **Y-only mismatch** caught
+(X matches, Y differs); unexposed Y bucketed unsupported and never a
+mismatch; unsupported features never block confirmation; plain mismatch
+bucketed; onboard sector unreadable/unsupported/mismatch; failed read
+after successful setter ack stays unconfirmed for DPI, rate and analog;
+Y-only and X mismatches at the DPI seam; live caches refresh on
+successful reads; rapid-off convention preserved; offline verification
+never confirms. Full `go build ./...`, `go vet ./...`, `go test ./...`
+and `go test -race ./...` green; both native builds compile to
+`/tmp/opencode/m2-check/` — not installed, not run against the live
+setup. `gofmt` clean on every touched file (the pre-existing EOF-newline
+debt in `ops.go` was fixed as a side effect; untouched files keep their
+recorded debt).
+
+**Remaining limitation.** No physical-device claims: the confirmation
+logic is exercised against fakes only. The setter *glue* (the
+`withDevice` closures around the seam functions) is straight-line code
+not covered by a fake wire layer — building one would mean simulating
+HID++ feature enumeration, which is out of scope for this pass; the
+decision logic inside the seams is fully covered. A getter that fails
+permanently now keeps settings pending until the attempt ceiling pauses
+retries (previously it "confirmed" silently) — that is the intended
+trade: unconfirmed beats falsely confirmed.
+
+---
+
 ## Rollback
 
 The live installation is untouched and remains the source of truth:

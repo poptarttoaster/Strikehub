@@ -47,7 +47,7 @@ func (c AnalogConfig) RtFlag() byte { return c.rtFlag }
 func (d *Device) analogIndex() (byte, error) {
 	f, err := d.FeatureIndex(FeatAnalogButtons)
 	if err != nil || f.Index == 0 {
-		return 0, fmt.Errorf("ANALOG_BUTTONS (0x1B0C) unavailable on this device")
+		return 0, fmt.Errorf("ANALOG_BUTTONS (0x1B0C) unavailable on this device: %w", ErrUnsupported)
 	}
 	return f.Index, nil
 }

@@ -396,9 +396,16 @@ func (d *Daemon) applyPolicyTracked() (string, error) {
 		d.notePending(err.Error())
 		return "", err
 	}
-	// Clean apply: read the device back before calling it confirmed.
-	if problems := d.verifyApplied(); len(problems) > 0 {
-		why := strings.Join(problems, "; ")
+	// Clean apply: read the device back before calling it confirmed. A
+	// failed read leaves the settings unconfirmed instead of silently
+	// passing (review M2); unsupported fields are logged only — a device
+	// that lacks a feature never blocks confirmation.
+	v := d.verifyApplied()
+	if len(v.Unsupported) > 0 {
+		d.log("verification: %s", strings.Join(v.Unsupported, "; "))
+	}
+	if !v.confirmed() {
+		why := v.reason()
 		d.notePending(why)
 		return why, nil
 	}
@@ -411,17 +418,57 @@ func (d *Daemon) applyPolicyTracked() (string, error) {
 // compare logic is exercisable without hardware.
 type verifyDevice interface {
 	OnboardMode() (byte, error)
-	CurrentDPI() (int, error)
+	CurrentDPIXY() (int, int, bool, error)
 	ReportRate() (int, []int, error)
 	AnalogConfig(button int) (hidpp.AnalogConfig, error)
 	CurrentProfileSector() (int, error)
 }
 
+// verifyVerdict buckets one verification pass. Every checked field lands in
+// exactly one bucket:
+//
+//   - Mismatched: the device reported a different value than desired.
+//   - Unreadable: the getter failed; the field cannot be confirmed now.
+//   - Unsupported: the device lacks the feature entirely; there is nothing
+//     to confirm (e.g. DPI Y on a single-axis device).
+//
+// A failed read is never a silent pass (review M2): unreadable fields keep
+// the settings unconfirmed.
+type verifyVerdict struct {
+	Mismatched  []string
+	Unreadable  []string
+	Unsupported []string
+}
+
+// confirmed reports whether every verifiable field matched. Mismatches and
+// unreadable fields keep the settings unconfirmed; unsupported fields never
+// block confirmation.
+func (v verifyVerdict) confirmed() bool {
+	return len(v.Mismatched) == 0 && len(v.Unreadable) == 0
+}
+
+// reason joins the blocking problems into one pending reason.
+func (v verifyVerdict) reason() string {
+	all := append(append([]string{}, v.Mismatched...), v.Unreadable...)
+	return strings.Join(all, "; ")
+}
+
+// addReadProblem buckets a getter failure: an explicitly unsupported
+// feature never blocks confirmation; any other failure leaves the field
+// unconfirmed (review M2).
+func (v *verifyVerdict) addReadProblem(field string, err error) {
+	if errors.Is(err, hidpp.ErrUnsupported) {
+		v.Unsupported = append(v.Unsupported, field+" not exposed by this device")
+		return
+	}
+	v.Unreadable = append(v.Unreadable, field+" read-back failed: "+err.Error())
+}
+
 // verifyApplied reads the device state back after an apply and compares it
-// with the desired configuration. It returns a list of mismatches; an empty
-// list means confirmed (or not verifiable — e.g. offline, or a getter that
-// failed, which is never treated as a mismatch).
-func (d *Daemon) verifyApplied() []string {
+// with the desired configuration. A failed getter leaves the field
+// unconfirmed instead of silently passing (review M2); unsupported features
+// are reported separately and never block confirmation.
+func (d *Daemon) verifyApplied() verifyVerdict {
 	d.mu.Lock()
 	mode := d.cfg.Mode
 	sw := d.cfg.Software
@@ -429,49 +476,71 @@ func (d *Daemon) verifyApplied() []string {
 	profiles := append([]hidpp.Profile(nil), d.profiles...)
 	d.mu.Unlock()
 
-	var problems []string
-	_ = d.withDevice(func(dev *hidpp.Device) error {
-		problems = verifyAppliedOn(dev, mode, sw, defSlot, locked, lockedSlot, profiles)
+	var v verifyVerdict
+	if err := d.withDevice(func(dev *hidpp.Device) error {
+		v = verifyAppliedOn(dev, mode, sw, defSlot, locked, lockedSlot, profiles)
 		return nil
-	})
-	return problems
+	}); err != nil {
+		// The device went away mid-verification: nothing is confirmed.
+		return verifyVerdict{Unreadable: []string{"device read failed: " + err.Error()}}
+	}
+	return v
 }
 
 // verifyAppliedOn is the pure comparison; split out so it can be tested
 // against a fake device without touching real hardware.
-func verifyAppliedOn(dev verifyDevice, mode int, sw store.Software, defSlot int, locked bool, lockedSlot int, profiles []hidpp.Profile) []string {
-	var problems []string
+func verifyAppliedOn(dev verifyDevice, mode int, sw store.Software, defSlot int, locked bool, lockedSlot int, profiles []hidpp.Profile) verifyVerdict {
+	var v verifyVerdict
 
-	if cur, err := dev.OnboardMode(); err == nil && int(cur) != mode {
-		problems = append(problems, fmt.Sprintf("device is in %s mode, wanted %s", hidpp.OnboardModeName(cur), modeName(mode)))
+	// The mode read-back applies in both onboard and software mode.
+	if cur, err := dev.OnboardMode(); err != nil {
+		v.addReadProblem("device mode", err)
+	} else if int(cur) != mode {
+		v.Mismatched = append(v.Mismatched, fmt.Sprintf("device is in %s mode, wanted %s", hidpp.OnboardModeName(cur), modeName(mode)))
 	}
 
 	if mode == store.ModeSoftware {
-		if dpi, err := dev.CurrentDPI(); err == nil && dpi != sw.DPIX {
-			problems = append(problems, fmt.Sprintf("DPI is %d, wanted %d", dpi, sw.DPIX))
+		x, y, hasY, err := dev.CurrentDPIXY()
+		if err != nil {
+			v.addReadProblem("DPI", err)
+		} else {
+			if x != sw.DPIX {
+				v.Mismatched = append(v.Mismatched, fmt.Sprintf("DPI is %d, wanted %d", x, sw.DPIX))
+			}
+			switch {
+			case !hasY:
+				// The device exposes no independent Y axis: nothing to
+				// compare, and nothing to confirm for Y.
+				v.Unsupported = append(v.Unsupported, "DPI Y not exposed by this device")
+			case y != sw.DPIY:
+				v.Mismatched = append(v.Mismatched, fmt.Sprintf("DPI Y is %d, wanted %d", y, sw.DPIY))
+			}
 		}
-		if rate, _, err := dev.ReportRate(); err == nil && rate != sw.RateHz {
-			problems = append(problems, fmt.Sprintf("report rate is %d Hz, wanted %d Hz", rate, sw.RateHz))
+		if rate, _, err := dev.ReportRate(); err != nil {
+			v.addReadProblem("report rate", err)
+		} else if rate != sw.RateHz {
+			v.Mismatched = append(v.Mismatched, fmt.Sprintf("report rate is %d Hz, wanted %d Hz", rate, sw.RateHz))
 		}
 		for b, s := range [2]store.AnalogSet{sw.AnalogL, sw.AnalogR} {
 			a, err := dev.AnalogConfig(b)
 			if err != nil {
-				continue // unreadable → not verifiable, not a mismatch
+				v.addReadProblem(fmt.Sprintf("button %d analog", b), err)
+				continue
 			}
 			if a.Actuation != s.Actuation {
-				problems = append(problems, fmt.Sprintf("button %d actuation is %d, wanted %d", b, a.Actuation, s.Actuation))
+				v.Mismatched = append(v.Mismatched, fmt.Sprintf("button %d actuation is %d, wanted %d", b, a.Actuation, s.Actuation))
 			}
 			switch {
 			case s.RapidOff && a.RapidTrigger != 0:
-				problems = append(problems, fmt.Sprintf("button %d rapid-off not confirmed (device reports level %d)", b, a.RapidTrigger))
+				v.Mismatched = append(v.Mismatched, fmt.Sprintf("button %d rapid-off not confirmed (device reports level %d)", b, a.RapidTrigger))
 			case !s.RapidOff && a.RapidTrigger != s.Rapid:
-				problems = append(problems, fmt.Sprintf("button %d rapid trigger is %d, wanted %d", b, a.RapidTrigger, s.Rapid))
+				v.Mismatched = append(v.Mismatched, fmt.Sprintf("button %d rapid trigger is %d, wanted %d", b, a.RapidTrigger, s.Rapid))
 			}
 			if a.Haptics != s.Haptics {
-				problems = append(problems, fmt.Sprintf("button %d haptics is %d, wanted %d", b, a.Haptics, s.Haptics))
+				v.Mismatched = append(v.Mismatched, fmt.Sprintf("button %d haptics is %d, wanted %d", b, a.Haptics, s.Haptics))
 			}
 		}
-		return problems
+		return v
 	}
 
 	// Onboard mode: the pinned/default slot must be the active sector.
@@ -480,7 +549,7 @@ func verifyAppliedOn(dev verifyDevice, mode int, sw store.Software, defSlot int,
 		target = lockedSlot
 	}
 	if target < 1 {
-		return nil
+		return v
 	}
 	sector := 0
 	for _, p := range profiles {
@@ -490,12 +559,14 @@ func verifyAppliedOn(dev verifyDevice, mode int, sw store.Software, defSlot int,
 		}
 	}
 	if sector == 0 {
-		return nil // nothing configured to activate
+		return v // nothing configured to activate
 	}
-	if cur, err := dev.CurrentProfileSector(); err == nil && cur != sector {
-		problems = append(problems, fmt.Sprintf("active profile sector is %d, wanted %d (slot %d)", cur, sector, target))
+	if cur, err := dev.CurrentProfileSector(); err != nil {
+		v.addReadProblem("active profile sector", err)
+	} else if cur != sector {
+		v.Mismatched = append(v.Mismatched, fmt.Sprintf("active profile sector is %d, wanted %d (slot %d)", cur, sector, target))
 	}
-	return problems
+	return v
 }
 
 // applySoftware writes the software-mode settings to the device. Device must
@@ -758,6 +829,7 @@ func (d *Daemon) setAnalog(button int, s analogSetP) (string, error) {
 	var warns []string
 	var readback hidpp.AnalogConfig
 	var haveReadback bool
+	var readErr error
 	aerr := d.withDevice(func(dev *hidpp.Device) error {
 		warns = applyAnalogSet(dev, button, set)
 		if a, err := dev.AnalogConfig(button); err == nil {
@@ -765,6 +837,8 @@ func (d *Daemon) setAnalog(button int, s analogSetP) (string, error) {
 			d.mu.Lock()
 			d.analog[button], d.analogOK[button] = a, true
 			d.mu.Unlock()
+		} else {
+			readErr = err
 		}
 		return nil
 	})
@@ -774,10 +848,11 @@ func (d *Daemon) setAnalog(button int, s analogSetP) (string, error) {
 		}
 		return "", aerr
 	}
-	if haveReadback {
-		// Confirm the firmware took the values; a mismatch marks the change
-		// unconfirmed so the retry engine re-applies it.
-		warns = append(warns, verifyAnalogSetOn(button, readback, set)...)
+	// Confirm the firmware took the values; a mismatch — or a read that
+	// failed after a successful write — marks the change unconfirmed so
+	// the retry engine re-applies it (review M2).
+	if why := analogReadbackProblem(button, set, readback, haveReadback, readErr); why != "" {
+		warns = append(warns, why)
 	}
 	if len(warns) > 0 {
 		why := strings.Join(warns, "; ")
@@ -785,6 +860,18 @@ func (d *Daemon) setAnalog(button int, s analogSetP) (string, error) {
 		return why, nil
 	}
 	return "", nil
+}
+
+// analogReadbackProblem reports the confirmation outcome for one button's
+// analog write: read-back mismatches against the desired set, or a read
+// that failed after a successful write — which leaves the acknowledged
+// change unconfirmed instead of silently confirmed (review M2). It returns
+// "" when the write is confirmed.
+func analogReadbackProblem(button int, s store.AnalogSet, a hidpp.AnalogConfig, haveReadback bool, readErr error) string {
+	if !haveReadback {
+		return fmt.Sprintf("button %d read-back failed after set: %v", button, readErr)
+	}
+	return strings.Join(verifyAnalogSetOn(button, a, s), "; ")
 }
 
 // verifyAnalogSetOn compares one button's read-back against the desired set,
@@ -804,6 +891,59 @@ func verifyAnalogSetOn(b int, a hidpp.AnalogConfig, s store.AnalogSet) []string 
 		problems = append(problems, fmt.Sprintf("button %d haptics read-back %d, wanted %d", b, a.Haptics, s.Haptics))
 	}
 	return problems
+}
+
+// dpiReader is the read-back slice the live DPI setter needs after a
+// successful write; *hidpp.Device satisfies it and tests substitute a fake
+// (review M2).
+type dpiReader interface {
+	CurrentDPIXY() (int, int, bool, error)
+}
+
+// verifyDPIAfterSet compares a post-set DPI read-back against the desired
+// X/Y. It returns the pending reason, or "" when confirmed: a failed read
+// leaves the acknowledged write unconfirmed, and Y is compared only where
+// the protocol exposes it (review M2). The live X cache is refreshed on a
+// successful read.
+func (d *Daemon) verifyDPIAfterSet(x, y int, dev dpiReader) string {
+	dx, dy, hasY, err := dev.CurrentDPIXY()
+	if err != nil {
+		return fmt.Sprintf("DPI %d/%d acknowledged but read-back failed: %v", x, y, err)
+	}
+	d.mu.Lock()
+	d.liveDPI = dx
+	d.mu.Unlock()
+	if dx != x {
+		return fmt.Sprintf("DPI read-back %d, wanted %d", dx, x)
+	}
+	if hasY && dy != y {
+		return fmt.Sprintf("DPI Y read-back %d, wanted %d", dy, y)
+	}
+	return ""
+}
+
+// rateReader is the read-back slice the live report-rate setter needs after
+// a successful write (review M2).
+type rateReader interface {
+	ReportRate() (int, []int, error)
+}
+
+// verifyRateAfterSet compares a post-set report-rate read-back against the
+// desired rate; a failed read leaves the acknowledged write unconfirmed
+// instead of silently confirmed (review M2). It returns the pending reason,
+// or "" when confirmed.
+func (d *Daemon) verifyRateAfterSet(hz int, dev rateReader) string {
+	cur, sup, err := dev.ReportRate()
+	if err != nil {
+		return fmt.Sprintf("report rate %d Hz acknowledged but read-back failed: %v", hz, err)
+	}
+	d.mu.Lock()
+	d.liveRate, d.rateSupport = cur, sup
+	d.mu.Unlock()
+	if cur != hz {
+		return fmt.Sprintf("report rate read-back %d Hz, wanted %d Hz", cur, hz)
+	}
+	return ""
 }
 
 type analogSetP struct {
@@ -845,13 +985,11 @@ func (d *Daemon) setDPI(x, y int) error {
 		if err := dev.SetDPI(x, y); err != nil {
 			return err
 		}
-		if di, err := dev.DPI(); err == nil {
-			d.mu.Lock()
-			d.liveDPI = di.Current
-			d.mu.Unlock()
-			if di.Current != x {
-				d.notePending(fmt.Sprintf("DPI read-back %d, wanted %d", di.Current, x))
-			}
+		// A setter acknowledgement alone is not confirmation: compare the
+		// read-back on both axes where the protocol exposes them, and
+		// leave the change unconfirmed when the read fails (review M2).
+		if why := d.verifyDPIAfterSet(x, y, dev); why != "" {
+			d.notePending(why)
 		}
 		return nil
 	})
@@ -915,13 +1053,10 @@ func (d *Daemon) setRate(hz int) error {
 		if err := dev.SetReportRate(hz); err != nil {
 			return err
 		}
-		if cur, sup, err := dev.ReportRate(); err == nil {
-			d.mu.Lock()
-			d.liveRate, d.rateSupport = cur, sup
-			d.mu.Unlock()
-			if cur != hz {
-				d.notePending(fmt.Sprintf("report rate read-back %d Hz, wanted %d Hz", cur, hz))
-			}
+		// As with DPI: the acknowledgement is not confirmation — a failed
+		// read leaves the change unconfirmed (review M2).
+		if why := d.verifyRateAfterSet(hz, dev); why != "" {
+			d.notePending(why)
 		}
 		return nil
 	})

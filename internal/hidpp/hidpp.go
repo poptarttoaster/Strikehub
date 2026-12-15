@@ -48,6 +48,11 @@ const (
 var (
 	ErrTimeout   = errors.New("hidpp: timed out waiting for device response")
 	ErrShortRead = errors.New("hidpp: response shorter than expected")
+	// ErrUnsupported marks a feature or value the device does not implement
+	// at all. Callers use errors.Is to tell "the device cannot do this"
+	// apart from "the read failed right now" (review M2): verification must
+	// never treat an unsupported feature as a failed confirmation.
+	ErrUnsupported = errors.New("unsupported")
 )
 
 // HIDPPError is a structured error returned by the device itself.

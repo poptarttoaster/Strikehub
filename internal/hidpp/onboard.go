@@ -35,7 +35,7 @@ func OnboardModeName(mode byte) string {
 func (d *Device) onboardIndex() (byte, error) {
 	f, err := d.FeatureIndex(FeatOnboardProfile)
 	if err != nil || f.Index == 0 {
-		return 0, fmt.Errorf("OnboardProfiles (0x8100) unavailable")
+		return 0, fmt.Errorf("OnboardProfiles (0x8100) unavailable: %w", ErrUnsupported)
 	}
 	return f.Index, nil
 }

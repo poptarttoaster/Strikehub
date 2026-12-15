@@ -266,7 +266,7 @@ func (d *Device) readDpiList(idx byte, ext bool) (min, max, step int) {
 func (d *Device) DPI() (DPIInfo, error) {
 	idx, ext := d.dpiFeature()
 	if idx == 0 {
-		return DPIInfo{}, fmt.Errorf("no adjustable-DPI feature")
+		return DPIInfo{}, fmt.Errorf("no adjustable-DPI feature: %w", ErrUnsupported)
 	}
 	var info DPIInfo
 	getFn := byte(0x02)
@@ -302,7 +302,7 @@ func (d *Device) DPI() (DPIInfo, error) {
 func (d *Device) CurrentDPI() (int, error) {
 	idx, ext := d.dpiFeature()
 	if idx == 0 {
-		return 0, fmt.Errorf("no adjustable-DPI feature")
+		return 0, fmt.Errorf("no adjustable-DPI feature: %w", ErrUnsupported)
 	}
 	getFn := byte(0x02)
 	if ext {
@@ -320,6 +320,46 @@ func (d *Device) CurrentDPI() (int, error) {
 		v = be16(cur[3:5])
 	}
 	return v, nil
+}
+
+// CurrentDPIXY reads sensor 0's current DPI X and Y. Y is only exposed when
+// the sensor's DPI_Y capability bit is set (extended feature 0x2202); on the
+// classic feature (0x2201) — or when the bit is clear — hasY is false and y
+// is 0. Verification compares Y only where the protocol exposes it (review
+// M2); the X word and its zero-fallback follow CurrentDPI exactly.
+func (d *Device) CurrentDPIXY() (x int, y int, hasY bool, err error) {
+	idx, ext := d.dpiFeature()
+	if idx == 0 {
+		return 0, 0, false, fmt.Errorf("no adjustable-DPI feature: %w", ErrUnsupported)
+	}
+	getFn := byte(0x02)
+	if ext {
+		getFn = 0x05
+	}
+	cur, err := d.Call(idx, getFn, 0x00)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	if len(cur) < 5 {
+		return 0, 0, false, ErrShortRead
+	}
+	x = be16(cur[1:3])
+	if x == 0 { // some firmware reports current in the second word
+		x = be16(cur[3:5])
+	}
+	if ext {
+		dpiY, _, cerr := d.sensorCaps(idx)
+		if cerr != nil {
+			return 0, 0, false, cerr
+		}
+		if dpiY {
+			if len(cur) < 7 {
+				return 0, 0, false, ErrShortRead
+			}
+			y, hasY = be16(cur[5:7]), true
+		}
+	}
+	return x, y, hasY, nil
 }
 
 // sensorCaps reads the 0x2202 fn1 sensor-capabilities byte for sensor 0.
@@ -346,7 +386,7 @@ func (d *Device) sensorCaps(idx byte) (dpiY, lod bool, err error) {
 func (d *Device) SetDPI(x, y int) error {
 	idx, ext := d.dpiFeature()
 	if idx == 0 {
-		return fmt.Errorf("no adjustable-DPI feature")
+		return fmt.Errorf("no adjustable-DPI feature: %w", ErrUnsupported)
 	}
 	if !ext {
 		_, err := d.Call(idx, 0x03, 0x00, byte(x>>8), byte(x&0xFF))
@@ -446,7 +486,7 @@ func (d *Device) ReportRate() (current int, supported []int, err error) {
 
 	f, ferr := d.FeatureIndex(FeatReportRate)
 	if ferr != nil || f.Index == 0 {
-		return 0, nil, fmt.Errorf("no report-rate feature")
+		return 0, nil, fmt.Errorf("no report-rate feature: %w", ErrUnsupported)
 	}
 	if list, e := d.Call(f.Index, 0x00); e == nil && len(list) >= 1 {
 		mask := list[0]
