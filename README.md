@@ -15,6 +15,13 @@ adds a daemon + tray + GUI stack and a 14-point reliability pass verified
 against real hardware — the full engineering log is in
 [`docs/reliability-pass.md`](docs/reliability-pass.md).
 
+> 🤖 **AI-assisted development** — StrikeHub's own code (daemon, tray, GUI,
+> store, API, reliability layer) was written with an AI coding assistant
+> (**Qwen4** via [OpenCode](https://opencode.ai)) working under the author's
+> direction: the author made the architecture and design decisions and
+> performed all hardware testing and verification. The assistant is a tool —
+> not a contributor, author, or copyright holder.
+
 ## Features
 
 - **Onboard profiles** — manage all 5 onboard profiles: per-profile DPI (X/Y),
@@ -104,7 +111,10 @@ StrikeHub stands on these projects and people:
   [fyne.io/systray](https://github.com/fyne-io/systray), and
   [godbus](https://github.com/godbus/dbus).
 
-StrikeHub was developed collaboratively with an AI coding assistant.
+Development was AI-assisted: **Qwen4** via [OpenCode](https://opencode.ai)
+generated and edited most of StrikeHub's code under the author's direction.
+The author made all design decisions and performed all hardware verification;
+the assistant is a tool, not a contributor or copyright holder.
 
 ## Disclaimer
 
