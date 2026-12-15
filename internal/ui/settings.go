@@ -122,7 +122,7 @@ func (a *App) buildSettings() fyne.CanvasObject {
 
 	// --- Verified vs unsupported features ---
 	verified := []string{
-		"✔ DPI — independent X/Y, 100–44000 in steps of 200",
+		"✔ DPI — independent X/Y, 100–44000 in steps of 20",
 		"✔ Polling rate — 125–8000 Hz (8000 Hz on LIGHTSPEED wireless; USB-wired caps at 1000 Hz)",
 		"✔ Left/right actuation point — 1–10",
 		"✔ Left/right rapid trigger + minimum actuation — 1–5",

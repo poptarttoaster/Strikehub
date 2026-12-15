@@ -1,8 +1,11 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"image"
+	"strconv"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -66,43 +69,17 @@ func (a *App) buildDashboard() fyne.CanvasObject {
 		container.NewVBox(battCap, layoutGap(2), a.batt, layoutGap(2), a.dBattPct, a.dBattTxt))
 	battTile := container.NewStack(tileBG(), container.NewPadded(battInner))
 
-	// --- DPI sliders ---
-	a.dpiXSlider = widget.NewSlider(dpiMin, dpiMax)
-	a.dpiXSlider.Step = dpiStep
-	a.dpiXSlider.SetValue(800)
-	a.dpiXLabel = canvas.NewText("800", rgb(0xF2F4F8))
-	a.dpiXLabel.TextSize = 16
-	a.dpiXSlider.OnChanged = func(v float64) {
-		if a.syncingActive() {
-			return
-		}
-		a.userTouch()
-		setText(a.dpiXLabel, fmt.Sprintf("%d", int(v)))
-		a.scheduleDPI()
-	}
-	a.dpiYSlider = widget.NewSlider(dpiMin, dpiMax)
-	a.dpiYSlider.Step = dpiStep
-	a.dpiYSlider.SetValue(800)
-	a.dpiYLabel = canvas.NewText("800", rgb(0xF2F4F8))
-	a.dpiYLabel.TextSize = 16
-	a.dpiYSlider.OnChanged = func(v float64) {
-		if a.syncingActive() {
-			return
-		}
-		a.userTouch()
-		setText(a.dpiYLabel, fmt.Sprintf("%d", int(v)))
-		a.scheduleDPI()
-	}
+	// --- DPI entry fields (typed input; applied debounced or on Enter) ---
+	a.dpiXEntry = a.newDPIEntry()
+	a.dpiYEntry = a.newDPIEntry()
 	a.dpiDeb = newDebouncer(debounceDelay)
 
 	a.dpiHint = wrapText(widget.NewLabel("Loading…"))
 	a.dpiHint.TextStyle = fyne.TextStyle{Italic: true}
 
 	dpiCard := panel("DPI", "", container.NewVBox(
-		container.NewBorder(nil, nil, widget.NewLabel("X"), nil,
-			container.NewVBox(a.dpiXSlider, a.dpiXLabel)),
-		container.NewBorder(nil, nil, widget.NewLabel("Y"), nil,
-			container.NewVBox(a.dpiYSlider, a.dpiYLabel)),
+		container.NewBorder(nil, nil, widget.NewLabel("X"), nil, a.dpiXEntry),
+		container.NewBorder(nil, nil, widget.NewLabel("Y"), nil, a.dpiYEntry),
 		a.dpiHint,
 	))
 
@@ -170,13 +147,83 @@ func (a *App) buildDashboard() fyne.CanvasObject {
 	))
 }
 
-// scheduleDPI fires a debounced SetDPI with the current slider values.
+// newDPIEntry builds one of the two numeric DPI entry fields. Typing schedules
+// a debounced SetDPI; pressing Enter applies immediately. Values outside the
+// sensor's verified limits are flagged inline by the validator.
+func (a *App) newDPIEntry() *widget.Entry {
+	e := widget.NewEntry()
+	e.SetPlaceHolder(fmt.Sprintf("%d–%d", dpiMin, dpiMax))
+	e.Validator = func(text string) error {
+		text = strings.TrimSpace(text)
+		if text == "" {
+			return errors.New("enter a value")
+		}
+		n, err := strconv.Atoi(text)
+		if err != nil {
+			return errors.New("whole numbers only")
+		}
+		if n < dpiMin || n > dpiMax {
+			return fmt.Errorf("must be %d–%d", dpiMin, dpiMax)
+		}
+		if n%dpiStep != 0 {
+			return fmt.Errorf("must be a multiple of %d", dpiStep)
+		}
+		return nil
+	}
+	e.OnChanged = func(string) {
+		if a.syncingActive() {
+			return
+		}
+		a.userTouch()
+		a.scheduleDPI()
+	}
+	e.OnSubmitted = func(string) {
+		if a.syncingActive() {
+			return
+		}
+		a.userTouch()
+		a.applyDPIImmediate()
+	}
+	return e
+}
+
+// scheduleDPI fires a debounced SetDPI with the current entry values. Values
+// are captured on the UI thread; if either field is invalid (mid-typing) the
+// schedule is skipped, so the last valid pair stays pending until the user
+// fixes it.
 func (a *App) scheduleDPI() {
-	x := int(a.dpiXSlider.Value)
-	y := int(a.dpiYSlider.Value)
+	x, okX := dpiValue(a.dpiXEntry.Text)
+	y, okY := dpiValue(a.dpiYEntry.Text)
+	if !okX || !okY {
+		return
+	}
 	a.dpiDeb.triggerWith(func() {
 		a.mutate("SetDPI", map[string]any{"dpiX": x, "dpiY": y})
 	})
+}
+
+// applyDPIImmediate commits both fields right away (Enter press): it cancels
+// the pending debounce and applies when both values are valid, otherwise it
+// surfaces the validation errors.
+func (a *App) applyDPIImmediate() {
+	a.dpiDeb.cancel()
+	x, okX := dpiValue(a.dpiXEntry.Text)
+	y, okY := dpiValue(a.dpiYEntry.Text)
+	if !okX || !okY {
+		a.dpiXEntry.Validate()
+		a.dpiYEntry.Validate()
+		return
+	}
+	a.mutate("SetDPI", map[string]any{"dpiX": x, "dpiY": y})
+}
+
+// dpiValue parses DPI entry text, reporting whether it is a valid sensor value.
+func dpiValue(text string) (int, bool) {
+	n, err := strconv.Atoi(strings.TrimSpace(text))
+	if err != nil || n < dpiMin || n > dpiMax || n%dpiStep != 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func (a *App) currentRateOptions() []int {
@@ -250,7 +297,7 @@ func (a *App) focusAssign(i int) {
 
 func (a *App) focusDPI() {
 	a.tabs.SelectIndex(0)
-	a.dpiHint.SetText("Sensor zone — use the DPI sliders (independent X and Y).")
+	a.dpiHint.SetText("Sensor zone — type the DPI values for X and Y, then press Enter.")
 	a.dpiHint.Refresh()
 }
 
@@ -333,16 +380,14 @@ func (a *App) updateDashboard(s stateSnapshot) {
 		}
 	}
 	if targetX > 0 && !a.recentEdit() && !a.syncingActive() {
-		if int(a.dpiXSlider.Value) != targetX {
-			a.withSync(func() { a.dpiXSlider.SetValue(float64(targetX)) })
+		if txt := fmt.Sprintf("%d", targetX); a.dpiXEntry.Text != txt {
+			a.withSync(func() { a.dpiXEntry.SetText(txt) })
 		}
-		setText(a.dpiXLabel, fmt.Sprintf("%d", targetX))
 	}
 	if targetY > 0 && !a.recentEdit() && !a.syncingActive() {
-		if int(a.dpiYSlider.Value) != targetY {
-			a.withSync(func() { a.dpiYSlider.SetValue(float64(targetY)) })
+		if txt := fmt.Sprintf("%d", targetY); a.dpiYEntry.Text != txt {
+			a.withSync(func() { a.dpiYEntry.SetText(txt) })
 		}
-		setText(a.dpiYLabel, fmt.Sprintf("%d", targetY))
 	}
 	setText(a.dpiXTile, fmt.Sprintf("%d", targetX))
 	setText(a.dpiYTile, fmt.Sprintf("%d", targetY))
@@ -388,6 +433,7 @@ func (a *App) updateDashboard(s stateSnapshot) {
 	}
 	a.rateHint.SetText(hint)
 }
+
 // rateText renders the polling-rate tile value.
 func rateText(hz int) string {
 	if hz <= 0 {

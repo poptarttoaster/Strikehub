@@ -40,11 +40,12 @@ var (
 const (
 	guiVersion = "1.0.0"
 
-	// dpiMin/dpiMax/dpiStep are the verified live sensor range of this
-	// device (100..44000 in steps of 200).
+	// dpiMin/dpiMax/dpiStep are the verified live sensor limits of this
+	// device: 100..44000, and the sensor only accepts multiples of 20
+	// (other values are rounded to the nearest multiple — verified live).
 	dpiMin        = 100
 	dpiMax        = 44000
-	dpiStep       = 200
+	dpiStep       = 20
 	refreshPeriod = 2 * time.Second
 	debounceDelay = 350 * time.Millisecond
 )
@@ -186,25 +187,23 @@ type App struct {
 	banner *widget.Label
 
 	// dashboard
-	connDot    *canvas.Circle
-	dName      *widget.Label
-	dFw        *widget.Label
-	batt       *batteryGauge
-	dBattPct   *widget.Label
-	dBattTxt   *widget.Label
-	modeSel    *widget.Select
-	profVal    *canvas.Text
-	dpiXTile   *canvas.Text
-	dpiYTile   *canvas.Text
-	rateTile   *canvas.Text
-	dpiHint    *widget.Label
-	dpiXSlider *widget.Slider
-	dpiXLabel  *canvas.Text
-	dpiYSlider *widget.Slider
-	dpiYLabel  *canvas.Text
-	rateSel    *widget.Select
-	rateHint   *widget.Label
-	dpiDeb     *debouncer
+	connDot   *canvas.Circle
+	dName     *widget.Label
+	dFw       *widget.Label
+	batt      *batteryGauge
+	dBattPct  *widget.Label
+	dBattTxt  *widget.Label
+	modeSel   *widget.Select
+	profVal   *canvas.Text
+	dpiXTile  *canvas.Text
+	dpiYTile  *canvas.Text
+	rateTile  *canvas.Text
+	dpiHint   *widget.Label
+	dpiXEntry *widget.Entry
+	dpiYEntry *widget.Entry
+	rateSel   *widget.Select
+	rateHint  *widget.Label
+	dpiDeb    *debouncer
 
 	// profiles
 	onboardBox *fyne.Container
@@ -466,6 +465,16 @@ func (b *debouncer) triggerWith(f func()) {
 		b.timer.Stop()
 	}
 	b.timer = time.AfterFunc(b.delay, f)
+}
+
+// cancel stops any pending call without running it.
+func (b *debouncer) cancel() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.timer != nil {
+		b.timer.Stop()
+		b.timer = nil
+	}
 }
 
 // ---------------------------------------------------------------------------
