@@ -1,0 +1,69 @@
+# StrikeHub — Independent Code Review and Reliability Pass
+
+The application has undergone an independent static source review. The overall architecture and visual design are good. Do not rewrite the application, redesign the interface, or remove existing working functionality.
+
+Address the following findings in priority order.
+
+## Critical reliability fixes
+
+1. Failed configuration application after device connection must not leave the daemon indefinitely treating the device as correctly configured. Track pending settings, retry transient failures with bounded backoff, and verify actual hardware state.
+
+2. Audit hardware operation synchronization throughout internal/daemon. Several functions retrieve d.dev under devMu and then release the mutex before performing complete hardware transactions. Ensure device lifetime and multi-command operations are properly serialized. Prevent disconnection, profile writes, reads and configuration changes from interfering with one another. Audit lock ordering to avoid deadlocks.
+
+3. Fix spawnGUI in internal/daemon/daemon.go. If the adjacent strikehub-gui executable is missing, the fallback must explicitly search PATH for strikehub-gui, not execute the daemon binary again.
+
+## Configuration persistence
+
+4. Investigate quick mouse power cycles and wireless reconnections that occur between the current six-second health checks. Implement supported connection notifications where practical. Ensure unexpected firmware configuration resets are detected and corrected.
+
+5. Distinguish desired configuration from confirmed hardware configuration. Preserve the user's preferred wireless polling rate when temporarily connecting through a wired connection.
+
+6. Verify rapid trigger Off encoding on physical hardware. Correct analogView so it does not misrepresent the actual RapidOff state. Never claim an unverified hardware setting was successfully applied.
+
+## Data integrity and API validation
+
+7. Stop discarding JSON decoding errors in the daemon API. Reject malformed parameters, incorrect types and missing required fields before performing mutations.
+
+8. Validate complete backup contents before modifying configuration or onboard sectors. Create a recovery backup before restoration. Handle interrupted or partial restores explicitly.
+
+9. Audit onboard profile writes for sector bounds, device compatibility, checksum validation, readback verification and unnecessary flash writes.
+
+10. Ensure simultaneous daemon startups cannot replace an active Unix socket or create competing hardware controllers. Implement reliable single-instance locking.
+
+## GUI and tray lifecycle
+
+11. Fix duplicate GUI instances after daemon restarts. Avoid relying solely on potentially stale process IDs. Ensure the GUI can re-register after reconnecting to the daemon.
+
+12. Investigate replacing the 50 ms X11 property polling loop with event-driven PropertyNotify monitoring. Preserve the currently working KDE Plasma XWayland taskbar and minimize-to-tray behavior.
+
+13. Ensure the GUI remains accessible when no system tray host is available.
+
+14. Preserve the current polished visual design, product illustration, custom sliders, taskbar icons and tray icons.
+
+## Automated testing
+
+Add meaningful automated tests for:
+
+- Daemon reconnect behavior.
+- Failed configuration application and retries.
+- Quick device disconnect/reconnect.
+- Concurrent hardware operations.
+- Device disconnection during profile writes.
+- Malformed API requests.
+- Configuration persistence.
+- Invalid and interrupted backup restoration.
+- Daemon and GUI single-instance behavior.
+- Rapid trigger state representation.
+- Desired versus actual hardware settings.
+
+Introduce mockable hardware interfaces where necessary without unnecessarily rewriting the working HID++ implementation.
+
+Run gofmt, go vet, go test, go test -race where supported, and production builds.
+
+Do not claim physical hardware tests passed unless actually performed.
+
+Do not disrupt the currently running installation without user approval. Work on a separate development build, preserve the existing working binaries, and provide a clear rollback procedure.
+
+Update the development documentation with each confirmed finding, implemented fix, test result and remaining limitation.
+
+Prioritize reliability and correctness over adding features.

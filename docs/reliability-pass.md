@@ -1,0 +1,452 @@
+# StrikeHub reliability pass — development notes
+
+Date: 2026-12-15
+Branch: `reliability-pass` (worktree `/home/dragonized/strikehub-dev`, from master `1c953e1`)
+Review basis: independent static source review (14 findings, recovered verbatim in
+`docs/review-2026-12-15.txt`).
+
+Ground rules honored throughout:
+
+- No rewrite or redesign; no removal of working functionality. The HID++
+  implementation is unchanged except where a finding names it.
+- The live installation was not touched. It runs from
+  `/home/dragonized/strikehub/bin` (master `1c953e1`); insurance copies of the
+  live binaries are in `/tmp/opencode/install-backup-20261215/`. Rollback is in
+  the last section.
+- Every finding below states: confirmed status, implemented fix, test result,
+  remaining limitation. Nothing marked "verified on hardware" was verified on
+  hardware — no physical device tests were performed in this pass.
+
+Commits on `reliability-pass`:
+
+| commit | contents |
+|---|---|
+| `79aabbe` | core daemon/store/API/UI fixes (findings 1–3, 5–8, 10–12) + store persistence hardening |
+| `5cce08b` | reset detection, safe restore, flash-write hygiene, tray-gated hide (findings 4, 8, 9, 13, GUI side of 5) |
+| `44551a6` | automated test suite + `ActiveSoftware=0` persistence bug fix |
+| (next) | this document + process-identity test |
+
+---
+
+## Findings and fixes
+
+### 1. Failed config application must not leave the device treated as configured — DONE (code)
+
+**Fix.** A pending/retry engine in `internal/daemon/daemon.go`:
+
+- `notePending(why)` marks desired-vs-confirmed divergence; the first failure
+  schedules an immediate retry on the next monitor tick, later failures use a
+  bounded backoff (`pendingDelay`: 500 ms doubling, ceiling 15 s).
+- `retryPending` re-applies the policy; success (with read-back verification
+  via `verifyApplied`/`verifyAppliedOn`) clears pending; a hard failure spaces
+  out the next attempt; after `maxPendingAttempts = 20` failures automatic
+  retries pause (next check in 24 h) until the next config change or reconnect.
+- Conditions outside the daemon's control return `*deferredError` and are
+  re-checked on a slow 5-minute schedule (`deferredRetry`) instead of burning
+  attempts.
+- `Snapshot` exposes `Pending`, `PendingWhy`, `PendingAttempts` so neither the
+  tray nor the GUI can imply an unconfirmed change took effect.
+
+**Tests.** `internal/daemon/pending_test.go`: backoff curve bounded and
+monotonic, snapshot transitions (note/due/ceiling-pause/clear/reset).
+
+**Limitation.** The engine state machine is tested; `applyPolicyTracked`
+itself needs a physical device and is exercised only by the hardware checks
+listed at the end. No fake-device seam was introduced (see "Automated tests"
+section for the rationale).
+
+### 2. Hardware-op synchronization audit — DONE (audit + conversions)
+
+**Fix.** Audited every fetch-then-use site in `internal/daemon`: all hardware
+transactions now run inside `withDevice`, which holds `devMu` for the whole
+multi-command operation, so disconnects, profile writes, reads and config
+changes cannot interleave. Lock discipline documented and statically checked:
+`devMu` before `mu`, never reversed. `Shutdown` made idempotent
+(`shutdownOnce`).
+
+**Tests.** Race detector green on all daemon paths exercised by the suite;
+lock-order invariant verified by audit script (no dynamic concurrency test —
+see limitation).
+
+**Limitation.** A concurrent-hardware-operations test needs a fake device
+seam; not added in this pass. The audit is static, plus race-tested engine
+paths.
+
+### 3. spawnGUI must search PATH, never re-exec the daemon — DONE
+
+**Fix.** `spawnGUI` (`internal/daemon/daemon.go`) prefers `strikehub-gui`
+adjacent to the daemon binary, then `exec.LookPath("strikehub-gui")`. It never
+falls back to its own executable path (the old bug). Missing binary produces an
+explicit `lastError`. The spawned child is reaped (`cmd.Wait` goroutine) and
+its recorded pid forgotten on exit, so `processAlive` never sees a zombie.
+
+**Tests.** `internal/daemon/spawngui_test.go`: PATH stub launch (shell stub
+records that it ran) and missing-binary error path.
+
+**Limitation.** None significant.
+
+### 4. Resets between health checks; connection notifications — DONE (bounded detection), notification deferred
+
+**Fix.** `health()` (every ~6 s from the monitor tick) now also reads the
+device's Onboard mode and compares it with the desired `cfg.Mode`. A mismatch
+(the known USB re-enumeration reset to Onboard) is logged, pending state
+reset, and the policy re-applied with a fresh retry cycle. Live values
+(DPI, report rate, analog settings, active sector) are deliberately **not**
+auto-corrected: the mouse changes those with its own buttons and re-applying
+would fight the user; the 30 s `refreshLive` poll keeps the caches honest.
+Mode is not switchable from the mouse, so mode drift can only be a reset.
+
+**Tests.** Mode-comparison logic is inside `health()`, which needs a device;
+covered by the hardware checklist item below. The re-apply path reuses the
+tested pending engine.
+
+**Limitation.** Detection latency is bounded by the ~6 s health tick, not
+instant. The supported instant-notification mechanism is udev; the machine's
+pre-existing udev rules are disabled and were left untouched (privileged
+change — needs explicit user approval). Until then, bounded-poll detection is
+the implemented behavior.
+
+### 5. Desired vs confirmed configuration; preserve 8000 Hz over wired — DONE
+
+**Fix.** The pending engine (finding 1) separates desired (`store.Config`)
+from confirmed state. The store keeps a desired 8000 Hz wireless rate:
+`clampSoftware` accepts every documented rate including 8000 and only
+normalizes nonsense values to 1000. When the current connection cannot reach
+the desired rate (wired ceiling 1000 Hz), `applySoftware` returns
+`*deferredError` — the rest of the settings still apply, the preference is
+kept, and the slow deferred re-check (5 min) plus the wireless reconnect
+re-apply cover the recovery. The GUI now surfaces the state: `stateSnapshot`
+carries `Pending`/`PendingWhy`/`PendingAttempts` and the dashboard banner
+shows "Settings not confirmed on device: …" instead of implying success.
+
+**Tests.** `internal/store/store_test.go` (8000 survives round-trip; invalid
+rate → 1000), `internal/daemon/pending_test.go` (`rateInList` wireless vs
+wired ceilings, `deferredError` typing), banner wiring compiled and race-
+tested with the UI suite.
+
+**Limitation.** The actual wireless↔wired switch behavior needs the physical
+mouse (checklist below).
+
+### 6. Rapid trigger Off encoding — CODE FIXED, PHYSICAL VERIFICATION OUTSTANDING
+
+**Fix.** `analogView` maps device rapid level 0 back to `RapidOff=true` so
+the checkbox round-trips with the writer, which encodes "off" as logical
+level 0. Because this firmware has **no confirmed distinct encoding for
+off**, the writer emits an explicit unverified-encoding warning instead of
+claiming success; nothing is reported as applied that was not confirmed.
+
+**Tests.** `internal/daemon/pending_test.go`: level 0 → RapidOff mapping,
+non-zero levels unaffected, unavailable read → zero view.
+
+**Limitation.** The wire encoding of "off" is unverified on hardware. The
+user must confirm on the physical mouse that toggling rapid-off behaves and
+displays correctly. This is the first checklist item.
+
+### 7. Stop discarding JSON decoding errors — DONE
+
+**Fix.** Daemon-side `decode()` uses `bytes.Reader` + `dec.More()` and
+rejects trailing data; all 21 call sites in `Handle` check the error. The API
+layer (`internal/api/api.go`) validates bodies with `json.Valid` (rejects
+malformed and trailing data before the handler runs), rejects bodies over
+1 MiB with an explicit "request body too large" instead of truncating into a
+confusing parse error, and bounds method names (`validMethod`: ≤40 chars,
+letters only).
+
+**Tests.** `internal/api/api_test.go` (wire-level: trailing data rejected,
+malformed rejected, valid accepted, oversize rejected with server still
+healthy afterwards, unknown method, method-name bounds) and
+`internal/daemon/pending_test.go` (`decode` unit: nil, valid, trailing,
+malformed).
+
+**Limitation.** None.
+
+### 8. Backup validation, recovery backup, interrupted restores — DONE
+
+**Fix.**
+
+- `BackupFile.Validate` (store): kind, version range, mode, slot and sector
+  ranges (1..5), non-empty base64 payload decodable within plausible size.
+  `LoadBackup` rejects names with path separators and validates before
+  returning.
+- `restore()` (daemon) now: (a) creates a **recovery backup** of the current
+  config plus every onboard sector *before* touching anything, and refuses
+  the restore if that snapshot cannot be created; (b) writes sectors first —
+  every sector validated against the device, all writes in one device
+  session — and saves the config only after the sector writes succeed, so a
+  failed flash write leaves the stored config intact; (c) names the failed
+  sector and the recovery-backup path in every partial-restore error.
+- Offline device with a sector-bearing backup: refused without modifying
+  anything ("reconnect and retry"). Config-only backups restore at any time.
+
+**Tests.** `internal/store/store_test.go`: backup round-trip and nine
+rejection cases (separator name, corrupt JSON, wrong kind, bad version,
+invalid mode, slot range, sector range, bad base64, empty payload). The
+restore ordering itself needs a device; covered by the checklist item.
+
+**Limitation.** An interrupted flash write mid-restore can only be exercised
+with real hardware; the recovery-backup path is the designed answer and is
+reported explicitly when it happens.
+
+### 9. Onboard write audit — DONE
+
+**Fix / audit results.**
+
+- `writeSector` recomputes the CRC-16/CCITT-FALSE checksum and verifies by
+  full read-back (confirmed against implementation).
+- `patchProfileSector` (name/rate/DPI/enabled patches) now **skips the flash
+  write when the patch changed nothing** — previously every set call rewrote
+  the sector even for identical values, burning wear cycles.
+- `readSectorChecked` verifies CRC and retries transiently; sector size has
+  a plausibility guard (`< 64` → "device busy").
+- Every write path (duplicate, import, button assignment, lock) is bounded by
+  `validateSlot`/`slotSector`; `DuplicateProfile` audited clean.
+
+**Tests.** `internal/hidpp/crc_test.go`: standard check vector
+(`"123456789"` → `0x29B1`), empty-input init value, table sanity, big-endian
+byte order matching `writeSector`.
+
+**Limitation.** The no-op skip and read-back verification run against the
+physical device only; checklist item.
+
+### 10. Single-instance daemon — DONE
+
+**Fix.** `api.Serve` binds the socket first. On `EADDRINUSE` it probes the
+holder (`ProbeAlive`: raw POST `/Ping`, matches the `"ok": true` reply):
+a live daemon → `ErrAlreadyRunning`, the second instance exits quietly
+(never steals the socket, never creates a competing hardware controller);
+a dead one → stale file removed, bind retried once. Shutdown unlinks only
+its own socket inode (`inodeOf` comparison), so a replacement socket created
+by someone else in the meantime is never removed.
+
+**Tests.** `internal/api/api_test.go`: second Serve on a live socket →
+`ErrAlreadyRunning` and the original still serving; stale plain file and
+closed-listener file both replaced successfully; `ProbeAlive` dead cases.
+
+**Limitation.** Inherent UDS race (probe-then-remove) is acceptable: bind is
+atomic, so at most one instance wins the socket; the loser exits.
+
+### 11. Duplicate GUI instances after daemon restarts — DONE
+
+**Fix.** `openGUI` signals only a pid verified via `/proc/<pid>/comm` to be
+exactly `strikehub-gui`; dead or recycled pids are cleared from the record.
+The GUI re-registers its pid every 30 s (`registerGUI` in `internal/ui/app.go`,
+bounded fast retries first), so a restarted daemon finds the running GUI
+instead of spawning a duplicate window. `spawnGUI` reaps its child (finding
+3).
+
+**Tests.** `internal/daemon/gui_test.go`: self-alive, test binary is not the
+GUI, pid beyond the kernel limit neither alive nor GUI, reaped child neither.
+
+**Limitation.** End-to-end "restart daemon → tray Open reuses the running
+GUI" needs a live session; checklist item.
+
+### 12. Event-driven PropertyNotify watcher — DONE
+
+**Fix.** The 50 ms X11 property poll in `internal/ui/xtray.go` is replaced by
+event-driven monitoring: `XSelectInput(PropertyChangeMask)` on the window,
+`unix.Select` on `XConnectionNumber` with a bounded 500 ms timeout tick
+(stop-responsiveness and self-healing), `XPending` drain (never `QLength`),
+foreign KWin `PropertyNotify` events tolerated (e.g.
+`_KDE_NET_WM_USER_CREATION_TIME`), `EINTR` continues the loop. The state
+transition mechanism is unchanged: single `_NET_WM_STATE` read, EWMH
+ClientMessage to root (`sh_send_state`) — the form KWin on Wayland honors —
+and `onHidden` invoked outside the lock. The event mechanism was verified
+with a two-connection probe before the rewrite. gofmt-clean file.
+
+**Tests.** Compile + UI race suite; the watcher itself is X-session
+behavior — checklist item (KDE Plasma XWayland minimize-to-tray must be
+re-confirmed in the live session).
+
+**Limitation.** None known beyond the physical re-verification.
+
+### 13. GUI accessible without a tray host — DONE
+
+**Fix.** `checkState` gates the hide-to-tray transition on the daemon's tray
+availability (`allowHide` callback reading the snapshot's `Tray` flag). With
+no tray host the watcher leaves the window manager's ordinary iconified state
+alone — taskbar button intact, window reachable — instead of applying
+SKIP_TASKBAR and hiding with no icon to bring it back. Before the first
+snapshot arrives the gate defaults to "do not hide" (safe). The gate is
+evaluated outside the X lock; a stale gate read self-corrects on the next
+tick.
+
+**Tests.** Compiled and race-tested with the UI suite; behavior is session-
+dependent — checklist item.
+
+**Limitation.** Tray availability is only as fresh as the 2 s state refresh;
+a tray host appearing/disappearing between refreshes delays the gate change
+by at most one refresh period.
+
+### 14. Preserve design, illustration, sliders, icons — CONSTRAINT HONORED
+
+No visual or interaction changes in this pass except the new banner text for
+the pending state (finding 5) and the tray-gated minimize behavior
+(finding 13), both required by the review. Product illustration, custom
+sliders, taskbar/tray icons and the dark theme are untouched. gofmt
+invariants preserved: `app.go` stays at exactly its 3 baseline hunks;
+`xtray.go`/`haptics.go`/`slider.go` stay clean. Physical visual confirmation
+is a checklist item.
+
+---
+
+## Bug found by the new tests (fixed in `44551a6`)
+
+`store.normalize()` rewrote a saved `ActiveSoftware` index of `0` to `-1`
+whenever software profiles existed ("0 means unset" heuristic), while the
+daemon assigns **0-based** indices (`profiles.go`) and uses `-1` as the none
+sentinel. Net effect: activating the *first* software profile never survived
+a restart. `normalize` now only clamps out-of-range/stale indices to none;
+`internal/store/store_test.go` pins 0, 1, -1 and stale-index round-trips plus
+the no-profiles case.
+
+---
+
+## Automated tests — coverage vs the review's list
+
+New hermetic tests (no device, no GUI, no network): `internal/store`
+(persistence, quarantine, backups, normalization), `internal/api` (strict
+JSON, oversize, single-instance, stale sockets, ProbeAlive), `internal/daemon`
+(pending engine, deferred error, rate ceilings, analog round-trip, strict
+decode, spawnGUI PATH stub, process identity), `internal/hidpp` (CRC).
+
+| Review test area | Coverage |
+|---|---|
+| Daemon reconnect behavior | **Not covered hermetically** — needs a fake device seam; monitor-loop re-apply reuses the tested pending engine. Hardware checklist. |
+| Failed config application and retries | Engine state machine covered; full apply path needs a device. |
+| Quick device disconnect/reconnect | Not covered (seam); `withDevice` serialization audited statically. |
+| Concurrent hardware operations | Lock-order static audit + race detector on engine paths; no concurrent device test. |
+| Device disconnection during profile writes | Not covered (seam); writes hold `devMu` for the whole session. |
+| Malformed API requests | **Covered** (`api_test.go`, `decode` unit). |
+| Configuration persistence | **Covered** (`store_test.go`, incl. the ActiveSoftware bug). |
+| Invalid and interrupted backup restoration | Structural rejection **covered**; interrupted flash restore needs a device. |
+| Daemon and GUI single-instance | Socket-level **covered**; pid-identity **covered**; end-to-end needs a session. |
+| Rapid trigger state representation | Codec-level **covered**; physical encoding pending (finding 6). |
+| Desired versus actual hardware settings | Rate ceilings/deferral/persistence/banner **covered**; actual confirmation needs a device. |
+
+**On mockable hardware interfaces:** the review allows introducing them
+"where necessary without unnecessarily rewriting the working HID++
+implementation". `hidpp.Device` is a concrete type used across every call
+site; threading an interface seam through the daemon would be a wide
+rewrite of working code. Decision: test the pure logic and engine state
+hermetically (done above), and cover device-interaction areas with the
+physical checklist instead. If deeper coverage is ever wanted, the natural
+seam is a small `deviceAPI` interface around the handful of methods the
+daemon calls — deliberately not done in this pass.
+
+---
+
+## Gates (all run in `/home/dragonized/strikehub-dev`)
+
+Environment: Go 1.27.5, `GOFLAGS=-mod=mod GOPROXY=off GOSUMDB=off`,
+`CGO_ENABLED=1` (X11).
+
+- `gofmt`: all 17 baseline files at or below their recorded hunk counts
+  (`app.go` exactly 3; `xtray.go`/`haptics.go`/`slider.go` 0); `store.go`
+  0; every new test file 0.
+- `go build ./...` — green.
+- `go vet ./...` — green.
+- `go test ./...` — green (api, daemon, hidpp, hits, store, ui; the rest
+  have no test files).
+- `go test -race ./internal/daemon/ ./internal/store/ ./internal/api/
+  ./internal/hidpp/ ./internal/ui/ ./internal/hits/` — green.
+- Production builds: `bin/strikehubd` and `bin/strikehub-gui` built in the
+  worktree only (`bin/` is gitignored). **Not installed, not run against the
+  live setup.**
+
+---
+
+## Hardware checklist (needs the user — nothing here was performed by this pass)
+
+1. **RapidOff (finding 6):** toggle rapid trigger off on the physical mouse;
+   confirm behavior matches and the UI checkbox reflects it after a refresh.
+2. **Tray UX (findings 12–14):** on KDE Plasma (XWayland): left-click tray
+   icon opens the window, right-click menu works, minimize hides to tray and
+   the tray icon brings it back; taskbar entry behavior unchanged.
+3. **No-tray accessibility (finding 13):** with no tray host available,
+   minimize leaves a normal taskbar entry (window reachable).
+4. **Wired/wireless polling (finding 5):** with the mouse wired at a 1000 Hz
+   ceiling and 8000 Hz desired, the banner shows the deferred/pending state
+   and the preference is not lost; switching to LIGHTSPEED wireless applies
+   8000 Hz.
+5. **Reset detection (finding 4):** unplug/replug the mouse (USB
+   re-enumeration → Onboard mode); the daemon re-applies the policy within
+   ~6 s (check the daemon log for "firmware reset detected").
+6. **Restore flow (finding 8):** back up, modify, restore; confirm the
+   recovery backup appears before the restore and a deliberate failure names
+   the sector + recovery path.
+7. **No-op writes (finding 9):** setting a profile name/rate to its current
+   value performs no flash write (no device activity in the log).
+8. **Single instance (finding 10):** starting a second daemon while one runs
+   exits quietly; the running instance keeps serving.
+9. **GUI re-registration (finding 11):** restart the daemon, then tray
+   "Open" reuses the running GUI instead of spawning a duplicate.
+10. **Visual parity (finding 14):** design, illustration, sliders and icons
+    unchanged.
+
+---
+
+## Rollback
+
+The live installation is untouched and remains the source of truth:
+
+- Live binaries: `/home/dragonized/strikehub/bin/{strikehubd,strikehub-gui,featdump}`
+  (built from master `1c953e1`). Running processes started from them.
+- Insurance copies: `/tmp/opencode/install-backup-20261215/` (same three
+  binaries, copied 2026-12-15 before any dev work).
+- Dev build: `/home/dragonized/strikehub-dev/bin/` (worktree only; never
+  installed by this pass).
+
+**To discard the dev work entirely:** nothing is installed, so no action is
+required. Optionally delete the worktree and branch:
+
+```sh
+git -C /home/dragonized/strikehub worktree remove /home/dragonized/strikehub-dev --force
+git -C /home/dragonized/strikehub branch -D reliability-pass
+```
+
+**To deploy the dev build after approval** (replaces live binaries; keep the
+backup copies):
+
+```sh
+# 1. stop the running instance (single-instance socket makes a double
+#    start harmless, but stop it cleanly first)
+pkill -f '/home/dragonized/strikehub/bin/strikehubd' || true
+pkill -f '/home/dragonized/strikehub/bin/strikehub-gui' || true
+# 2. install dev binaries
+install -m 755 /home/dragonized/strikehub-dev/bin/strikehubd \
+               /home/dragonized/strikehub/bin/strikehubd
+install -m 755 /home/dragonized/strikehub-dev/bin/strikehub-gui \
+               /home/dragonized/strikehub/bin/strikehub-gui
+# 3. restart the daemon (GUI starts from the tray on demand)
+/home/dragonized/strikehub/bin/strikehubd &
+```
+
+**To roll back a deployment:** restore the insurance copies over
+`/home/dragonized/strikehub/bin/`, restart the daemon:
+
+```sh
+install -m 755 /tmp/opencode/install-backup-20261215/strikehubd \
+               /home/dragonized/strikehub/bin/strikehubd
+install -m 755 /tmp/opencode/install-backup-20261215/strikehub-gui \
+               /home/dragonized/strikehub/bin/strikehub-gui
+pkill -f '/home/dragonized/strikehub/bin/strikehubd' || true
+/home/dragonized/strikehub/bin/strikehubd &
+```
+
+**Shared state note:** dev and live builds share `~/.config/strikehub`
+(config/backups) and the same `$XDG_RUNTIME_DIR/strikehub.sock`. The
+single-instance guard (finding 10) prevents a dev daemon from running
+alongside the live one — a second start exits quietly with
+`ErrAlreadyRunning`. Corrupt-config quarantine and the ActiveSoftware fix
+are forward-compatible: the dev build reads and writes the same v1 config
+format.
+
+---
+
+## Remaining known items (not findings, carried from the review backlog)
+
+- `maxHaptics` wording in the UI is imprecise (cosmetic).
+- Game detection is not implemented (unavailable under Wayland); software
+  profiles apply manually or as default — the daemon never claims
+  auto-switching it cannot do.
+- Full feature-parity sweep against G HUB still needs the physical mouse.
