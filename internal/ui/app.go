@@ -35,12 +35,17 @@ import (
 //go:embed superstrike.png
 var superstrikePNG []byte
 
-//go:embed icon.svg
-var iconSVG []byte
+// Window icon is a rasterized PNG: Fyne's SVG-to-window-icon path silently
+// produces nothing on this stack, and oversized PNGs (256px) also fail to
+// land in _NET_WM_ICON. icon.png is rendered at 128px from icon.svg, which
+// is kept only as the design source.
+//
+//go:embed icon.png
+var iconPNG []byte
 
 var (
 	mouseRes = fyne.NewStaticResource("superstrike.png", superstrikePNG)
-	iconRes  = fyne.NewStaticResource("icon.svg", iconSVG)
+	iconRes  = fyne.NewStaticResource("icon.png", iconPNG)
 )
 
 const (

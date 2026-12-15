@@ -4,28 +4,14 @@
       <stop offset="0" stop-color="#1b6fff"/>
       <stop offset="1" stop-color="#5bc0ff"/>
     </linearGradient>
-    <radialGradient id="sheen" cx="0.5" cy="0.3" r="0.75">
-      <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/>
-      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
-    </radialGradient>
   </defs>
   <rect x="0" y="0" width="256" height="256" rx="58" fill="url(#bg)"/>
-  <rect x="0" y="0" width="256" height="256" rx="58" fill="url(#sheen)"/>
-
-  <!-- mouse body -->
-  <path d="M128 38
-           C95 38 83 74 81 108
-           C79 152 72 186 91 209
-           C104 225 120 228 128 228
-           C136 228 152 225 165 209
-           C184 186 177 152 175 108
-           C173 74 161 38 128 38 Z"
-        fill="#ffffff" opacity="0.97"/>
-
-  <!-- click split -->
-  <path d="M128 42 L128 120" stroke="#1b6fff" stroke-width="5" stroke-opacity="0.45"/>
-  <!-- scroll wheel -->
-  <rect x="120" y="72" width="16" height="42" rx="8" fill="#1b6fff"/>
-  <!-- haptic pulse hint -->
-  <circle cx="128" cy="93" r="58" fill="none" stroke="#ffffff" stroke-width="3" stroke-opacity="0.25"/>
+  <!-- Logitech G mark (white), centered -->
+  <g transform="translate(51.25,51.25) scale(0.919)" fill="#ffffff">
+    <path d="m 128.75863,143.48741 h 34.69195 V 68.460106 H 87.927649 V 102.72745 H 128.75863 Z
+             M 87.459929,7.8840332e-5 C 41.220466,7.8840332e-5 3.5814188,37.277199 3.5814188,83.517342
+             c 0,46.239448 37.6390472,83.514578 83.8785102,83.514578 v -34.76691
+             c -27.242972,0 -48.752347,-22.2219 -48.752347,-48.747668
+             0,-27.244993 21.509375,-48.748333 48.752347,-48.748333 z"/>
+  </g>
 </svg>
