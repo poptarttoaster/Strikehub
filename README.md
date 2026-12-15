@@ -44,7 +44,7 @@ OpenGL development headers (e.g. `libx11-dev`, `libgl1-mesa-dev`, or your
 distro's `xorg-dev` equivalent).
 
 ```sh
-git clone https://github.com/poptarttoaster/strikehub
+git clone https://github.com/poptarttoaster/Strikehub
 cd strikehub
 go build -o bin/strikehubd ./cmd/strikehubd
 go build -o bin/strikehub-gui ./cmd/strikehub-gui
