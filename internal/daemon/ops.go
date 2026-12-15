@@ -669,9 +669,14 @@ func applyAnalogSet(dev *hidpp.Device, b int, s store.AnalogSet) []string {
 func (d *Daemon) refreshLive() error {
 	return d.withDevice(func(dev *hidpp.Device) error {
 		changed := false
-		if di, err := dev.DPI(); err == nil {
+		// Review L2: the periodic poll consumes only the current DPI, so use
+		// the lightweight single-get read. The full DPI() also pages the
+		// capability list (up to 16 requests on the extended feature) every
+		// poll for Min/Max/Step values nothing here reads; the snapshot gets
+		// those from the one-shot readState at connect instead.
+		if cur, err := dev.CurrentDPI(); err == nil {
 			d.mu.Lock()
-			d.liveDPI = di.Current
+			d.liveDPI = cur
 			d.mu.Unlock()
 		}
 		if cur, sup, err := dev.ReportRate(); err == nil {

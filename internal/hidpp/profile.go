@@ -284,7 +284,25 @@ func allEq(b []byte, v byte) bool {
 // readSector reads `size` bytes from a sector via 16-byte reads. The device
 // rejects reads that run past the sector, so for a size that isn't a multiple
 // of 16 the final read is aligned to (size-16) and its tail kept.
+// readSector reads a sector by number in 16-byte pages, failing fast on the
+// first read error.
 func (d *Device) readSector(idx byte, sector, size int) ([]byte, error) {
+	return d.readSectorBy(time.Time{}, idx, sector, size)
+}
+
+// readSectorBy reads like readSector but refuses to start a new page read
+// once deadline has passed (a zero deadline reads without bound). Each
+// in-flight page read still gets its full per-call timeout. writeSector
+// passes the transaction deadline so the verification read-back shares the
+// write budget (review L2); an expired budget surfaces as ErrWriteUncertain
+// because the only caller with a deadline is a write transaction.
+func (d *Device) readSectorBy(deadline time.Time, idx byte, sector, size int) ([]byte, error) {
+	expired := func(off int) error {
+		if deadline.IsZero() || time.Now().Before(deadline) {
+			return nil
+		}
+		return fmt.Errorf("%w: write budget expired during read-back at offset %d of %d bytes", ErrWriteUncertain, off, size)
+	}
 	read16 := func(off int) ([]byte, error) {
 		c, err := d.Call(idx, 0x05, byte(sector>>8), byte(sector&0xFF), byte(off>>8), byte(off&0xFF))
 		if err != nil {
@@ -298,6 +316,9 @@ func (d *Device) readSector(idx byte, sector, size int) ([]byte, error) {
 	out := make([]byte, 0, size+16)
 	off := 0
 	for ; off+16 <= size; off += 16 {
+		if err := expired(off); err != nil {
+			return nil, err
+		}
 		c, err := read16(off)
 		if err != nil {
 			return nil, err
@@ -305,6 +326,9 @@ func (d *Device) readSector(idx byte, sector, size int) ([]byte, error) {
 		out = append(out, c...)
 	}
 	if off < size { // partial final chunk, read end-aligned
+		if err := expired(off); err != nil {
+			return nil, err
+		}
 		c, err := read16(size - 16)
 		if err != nil {
 			return nil, err
@@ -417,16 +441,50 @@ func (d *Device) ActiveProfile() (Profile, error) {
 	return DecodeProfile(sector, raw), nil
 }
 
+// defaultWriteBudget bounds one onboard sector write — every write step plus
+// the verification read-back — so a device that stops acknowledging cannot
+// hold the shared hardware transaction lock for minutes (review L2). A
+// healthy write completes in well under a second (physically verified
+// 2026-12-15); at the 4 s per-call timeout the budget still absorbs ~15
+// full step timeouts, far more than the sporadic missing acknowledgements
+// the writer tolerates. Device.WriteBudget overrides it.
+const defaultWriteBudget = 60 * time.Second
+
 // writeSector recomputes the CRC over a sector buffer and writes it back, then
 // verifies by reading it again. The write step functions may not ack, so we
 // tolerate read timeouts there and rely on the read-back for confirmation.
+//
+// Review L2: the whole transaction — begin, every chunk, commit and the
+// verification read-back — shares one wall-clock budget. The per-step
+// tolerance is unchanged: an isolated step that does not ack still gets its
+// full per-call timeout. If the budget expires mid-write the outcome is
+// unknown: writeSector stops without verifying and returns an
+// ErrWriteUncertain error. It never retries the write itself, and callers
+// must not automatically re-issue it.
 func (d *Device) writeSector(idx byte, sector int, data []byte) error {
 	n := len(data)
 	crc := crc16(data[:n-2])
 	data[n-2] = byte(crc >> 8)
 	data[n-1] = byte(crc & 0xFF)
 
+	budget := d.WriteBudget
+	if budget <= 0 {
+		budget = defaultWriteBudget
+	}
+	deadline := time.Now().Add(budget)
+	// expired reports whether the budget ran out before this step began;
+	// once it has, no new IO is started.
+	expired := func(step string) error {
+		if time.Now().Before(deadline) {
+			return nil
+		}
+		return fmt.Errorf("%w: write budget %s expired before %s", ErrWriteUncertain, budget, step)
+	}
+
 	// begin write
+	if err := expired("the begin-write step"); err != nil {
+		return err
+	}
 	if _, err := d.Call(idx, 0x06, byte(sector>>8), byte(sector&0xFF), 0x00, 0x00, byte(n>>8), byte(n&0xFF)); err != nil && !isTimeout(err) {
 		return err
 	}
@@ -437,17 +495,24 @@ func (d *Device) writeSector(idx byte, sector int, data []byte) error {
 		if end > n {
 			end = n
 		}
+		if err := expired(fmt.Sprintf("streaming bytes %d..%d of %d", off, end, n)); err != nil {
+			return err
+		}
 		if _, err := d.Call(idx, 0x07, data[off:end]...); err != nil && !isTimeout(err) {
 			return err
 		}
 	}
 	// commit
+	if err := expired("the commit step"); err != nil {
+		return err
+	}
 	if _, err := d.Call(idx, 0x08); err != nil && !isTimeout(err) {
 		return err
 	}
 
-	// verify
-	got, err := d.readSector(idx, sector, n)
+	// verify — the read-back shares the same deadline, so a slow device
+	// cannot stretch the transaction past the budget either.
+	got, err := d.readSectorBy(deadline, idx, sector, n)
 	if err != nil {
 		return err
 	}

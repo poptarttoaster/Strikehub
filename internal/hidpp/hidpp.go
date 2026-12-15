@@ -53,6 +53,13 @@ var (
 	// apart from "the read failed right now" (review M2): verification must
 	// never treat an unsupported feature as a failed confirmation.
 	ErrUnsupported = errors.New("unsupported")
+	// ErrWriteUncertain marks an onboard sector write whose outcome is
+	// unknown: the overall write budget expired mid-stream or during the
+	// verification read-back, so the device may or may not have committed
+	// the sector. Callers must surface the error and never automatically
+	// re-issue the write (review L2) — a blind retry could double-apply a
+	// flash write to onboard memory.
+	ErrWriteUncertain = errors.New("hidpp: sector write outcome uncertain")
 )
 
 // HIDPPError is a structured error returned by the device itself.
@@ -108,13 +115,18 @@ type Device struct {
 	VendorID  uint16 // USB vendor ID from sysfs HID_ID (0 = unknown)
 	ProductID uint16 // USB product ID from sysfs HID_ID (0 = unknown)
 	Timeout   time.Duration
+	// WriteBudget bounds the total wall-clock time of one onboard sector
+	// write including its verification read-back (review L2), so a device
+	// that stops acknowledging cannot hold the shared hardware transaction
+	// lock for minutes. Zero means defaultWriteBudget.
+	WriteBudget time.Duration
 }
 
 // NewDevice wraps an already-open HID++ channel. Open is the production
 // path; this seam lets tests drive a Device over an in-process socket pair
 // without a hidraw node or hardware (review M1).
 func NewDevice(f *os.File, path string, index byte) *Device {
-	return &Device{f: f, Path: path, Index: index, Timeout: 4 * time.Second}
+	return &Device{f: f, Path: path, Index: index, Timeout: 4 * time.Second, WriteBudget: defaultWriteBudget}
 }
 
 // Open opens a hidraw node for HID++ traffic. The caller is responsible for

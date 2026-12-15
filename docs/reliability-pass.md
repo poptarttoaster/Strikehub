@@ -1446,6 +1446,91 @@ in this change reads, logs or writes it.
 
 ---
 
+### L2. Device polling and transaction duration — FIXED
+
+**Status: confirmed at `c385d23`, still applies.** H1–M6 touched neither
+`refreshLive` nor `writeSector`, so the reviewed lines still hold (shifted:
+`refreshLive` is ops.go:669, `writeSector` was profile.go:423 before this
+change):
+
+- **Polling.** `refreshLive` — the pollLoop's every-30 s read — called
+  `dev.DPI()` while consuming only `di.Current`. `DPI()` resolves the DPI
+  feature, pages the capability list (`readDpiList`: one request on classic
+  0x2201, up to 16 page requests on extended 0x2202) and only then fetches
+  the current value; the list's Min/Max/Step were dropped every cycle.
+- **Transaction duration.** `writeSector` tolerates a complete per-call HID
+  timeout (4 s) on each begin/chunk/commit step while callers hold `txnMu`
+  (the shared settings-transaction lock): a 512-byte sector is up to 66
+  steps, so a device that stops acking held the lock for up to ~264 s. The
+  verification read-back was unbounded as well.
+
+**Fix.**
+
+- `refreshLive` now reads `CurrentDPI()` (device.go:322) — a single get, no
+  list paging, the same wire call as `DPI().Current`, already documented as
+  the cheap periodic read and used by the verification paths. `readState`
+  keeps the full `DPI()`: it runs once at connect (daemon.go:548) and feeds
+  the snapshot's DPI range — the only consumer of the list data.
+- Sector writes now have an overall wall-clock budget: `Device.WriteBudget`
+  (hidpp.go:122, default 60 s, overridable) is checked before every step —
+  begin, each 16-byte chunk, commit — and the verification read-back shares
+  the same deadline (`readSectorBy`, profile.go:299). The per-step tolerance
+  is unchanged: an isolated step that does not ack still gets its full
+  per-call timeout. If the budget expires mid-write, `writeSector` stops
+  without verifying and returns the new `hidpp.ErrWriteUncertain` sentinel
+  (hidpp.go:62): the outcome is unknown, the write is not retried.
+- No automatic repetition of an uncertain flash write: `writeSector` never
+  re-issues a step; the patch path (`patchProfileSector`) and the restore
+  path (`restoreSectors`) already fail fast on a write error (traced — the
+  pending/retry engine only tracks software-mode settings, never sector
+  data). The sentinel lets any caller tell "outcome unknown, do not retry"
+  from "confirmed failure".
+
+**Why 60 s.** A healthy write completes in well under a second (physical
+verification 2026-12-15, hardware checklist item 7: a changed name performs
+a real flash write with read-back). At the 4 s per-call timeout the budget
+still absorbs ~15 fully timed-out steps across the whole transaction — far
+more than the sporadic missing acknowledgements the writer tolerates — while
+the worst-case `txnMu` hold drops from ~264 s to ~64 s (budget plus one
+in-flight call). A device that misses *every* step's ack is broken or busy,
+not exhibiting the "some steps may omit acknowledgements" behaviour; for it,
+`ErrWriteUncertain` is the honest report, and the next `readState`/profile
+refresh shows the device's true state without any blind write.
+
+**Tests (hermetic, fake device).** New `internal/hidpp/writebudget_test.go`
+(socketpair fake, the M1/M6 pattern):
+
+- `TestWriteSectorHappyPathVerifies`: a fully acked write round-trips —
+  exactly one begin, 32 chunks, one commit, 32 verification pages, stored
+  bytes match — the budget does not disturb healthy writes.
+- `TestWriteSectorBudgetBoundsElapsed`: a non-acking fake with a 250 ms
+  budget and 25 ms per-call timeout yields `ErrWriteUncertain` with elapsed
+  ≤ 500 ms (the unbounded writer grinds ~850 ms), exactly one begin (no
+  re-issue), well under 32 chunks, no commit and no verification reads.
+  Mutation-checked: restoring the unbounded writer fails this test
+  (elapsed 0.82 s, no error raised).
+- `TestWriteSectorMismatchIsNotUncertain`: an acked write whose read-back is
+  corrupted reports a plain verification failure, *not* `ErrWriteUncertain`
+  (the M2 taxonomy: the write completed; the data did not).
+
+New `internal/daemon/livepoll_test.go`: `TestRefreshLiveUsesLightweightDPIRead`
+counts requests to the classic DPI feature on a fake mouse — `refreshLive`
+issues 0 capability-list reads, 1 current-DPI get, and `liveDPI` becomes the
+fake's 800. Mutation-checked: restoring `DPI()` fails it (1 list read).
+
+**Physical verification.** None for this change — no claims are made. The
+live daemon and the physical mouse are untouched; whether real firmware ever
+misses acks inside the 60 s budget belongs to the hardware checklist, not
+this pass. The user's deliberate 1 kHz polling setting is untouched.
+
+**Gates.** `gofmt` clean on the touched files (`profile.go`'s pre-existing
+struct-alignment debt left alone, per this pass's convention); `git diff
+--check`, `go build ./...`, `go vet ./...`, `go test -count=1 ./...` and
+`go test -race -count=1 ./...` green; both native builds compile to
+`/tmp/opencode/l2-check/` — not installed, not run against the live setup.
+
+---
+
 ## Rollback
 
 The live installation is untouched and remains the source of truth:
