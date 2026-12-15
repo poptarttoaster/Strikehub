@@ -597,6 +597,79 @@ Environment: Go 1.27.5, `GOFLAGS=-mod=mod GOPROXY=off GOSUMDB=off`,
 
 ---
 
+## Second review pass — 2026-12-15 (findings H1–H3, M1–M6, L1–L3)
+
+Basis: the peer-review handoff (`StrikeHub-Qwen4-Review-Handoff.md`), traced
+against HEAD `c385d23` — exactly the reviewed commit, so the review's line
+numbers apply directly to the current code. Ground rules honored: smallest
+coherent change per root cause; hermetic tests only (fake devices / temp
+dirs); no physical-device claims beyond the cited kernel-journal captures;
+the live daemon, installed desktop files, udev configuration and the mouse
+are untouched; nothing is deployed, tagged or published from this pass.
+Each finding below states: confirmed status at `c385d23`, implemented fix,
+hermetic test result, and remaining limitation.
+
+### H1. Discovery can select an unrelated Logitech mouse — FIXED
+
+**Confirmed status.** Still applies at `c385d23`. `findMouse`
+(internal/daemon/daemon.go:548–585) scored candidates by name and features
+(+6 Superstrike-like name, +8 analog-buttons, +4 onboard-profiles, −4
+receiver name) and selected the *smallest* positive score — inverted from
+its own comment — so an unrelated mouse qualifying with onboard profiles
+alone (score 4) outranked the genuine Superstrike (score 18), and
+connectAsync applied the configured policy to whatever won
+(daemon.go:529–542). Fixing the comparison direction alone would still
+leave other devices eligible, exactly as the review says.
+
+**Identity evidence.** Adequate, from repository/hardware captures, not
+guesses:
+
+- Wireless `046d:40bd` — hid-logitech-dj child of the LIGHTSPEED receiver,
+  kernel name "Logitech X2 SUPERSTRIKE", HID++ 4.2, device index 0x01
+  (kernel journal capture 2026-12-15; upstream
+  k4z-1337/linux-superstrike `REVERSE_ENGINEERING.md` notes).
+- Wired `046d:c0a8` — kernel name "Logitech PRO X2 SUPERSTRIKE" (kernel
+  journal capture 2026-12-15 01:35:50, `usb 6-4: New USB device found,
+  idVendor=046d, idProduct=c0a8`).
+- `046d:c54d` is the LIGHTSPEED receiver itself — a transport, not the
+  mouse — and is explicitly excluded.
+
+The captures never show wireless and wired enumerating simultaneously;
+simultaneous enumeration is treated as ambiguity, not as a tie to break.
+
+**Implemented fix.** `findMouse` (now a Daemon method) gates candidates on
+the sysfs USB identity parsed from `HID_ID` — never on the marketing name
+or the feature set. `hidpp.Discover` parses `HID_ID` into
+`Device.VendorID`/`Device.ProductID`; a malformed or unreadable identity
+stays 0:0 and matches nothing (fail closed). Only `046d:40bd` and
+`046d:c0a8` are eligible; the receiver and every unrelated mouse are
+ineligible regardless of name or features. More than one eligible candidate
+fails closed with an "ambiguous identity" error instead of guessing. Every
+handle not returned is closed before returning, so a rejected or ambiguous
+discovery leaks no file descriptors (part of review M4's handle-leak; the
+rest of M4 — multi-index probing, monitor TOCTOU, connect-after-Shutdown —
+is addressed under M4). Discovery is injectable via a `Daemon.discover`
+field (production: `hidpp.Discover`), so the acceptance lineups run
+hermetically.
+
+**Test result.** `internal/daemon/findmouse_test.go` (hermetic; fake
+lineups, no hardware): genuine `40bd` wins over an impostor with a
+Superstrike-like name, an unrelated mouse and the receiver; wired `c0a8`
+qualifies alone; unrelated-alone is rejected with an error naming the
+supported identities and `connectAsync` publishes nothing (no device, no
+writes); a dual-identity lineup fails closed as ambiguous; `connectAsync`
+publishes exactly the identity-verified device from a mixed lineup.
+`go build ./...`, `go vet ./...`, `go test ./...` and
+`go test -race ./...` green.
+
+**Remaining limitation.** Selection is identity-only by design: a genuine
+device whose sysfs `HID_ID` cannot be read is rejected (fail closed) rather
+than trusted on name alone. The dual-transport ambiguity path has not been
+observed on hardware; if it ever occurs in practice, a transport preference
+would be a user decision, not a guess in code.
+
+---
+
 ## Rollback
 
 The live installation is untouched and remains the source of truth:

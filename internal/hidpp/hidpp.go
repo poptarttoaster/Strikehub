@@ -95,12 +95,14 @@ func errName(code byte) string {
 // on a receiver). All calls are serialised by mu so request/response pairs on
 // the shared hidraw fd never interleave.
 type Device struct {
-	mu       sync.Mutex
-	f        *os.File
-	Path     string // /dev/hidrawN
-	Index    byte   // HID++ device index
-	Name     string // HID name from sysfs, if known
-	Timeout  time.Duration
+	mu        sync.Mutex
+	f         *os.File
+	Path      string // /dev/hidrawN
+	Index     byte   // HID++ device index
+	Name      string // HID name from sysfs, if known
+	VendorID  uint16 // USB vendor ID from sysfs HID_ID (0 = unknown)
+	ProductID uint16 // USB product ID from sysfs HID_ID (0 = unknown)
+	Timeout   time.Duration
 }
 
 // Open opens a hidraw node for HID++ traffic. The caller is responsible for
@@ -222,4 +224,3 @@ func (d *Device) read(deadline time.Time) ([]byte, error) {
 		return buf[:nr], nil
 	}
 }
-

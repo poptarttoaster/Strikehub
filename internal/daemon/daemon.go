@@ -42,11 +42,15 @@ type Logf func(format string, args ...any)
 // holding devMu; it must never be taken before devMu in the same call
 // chain. Cached-state readers (Snapshot, trayUpdate) only take mu.
 type Daemon struct {
-	mu   sync.Mutex
-	cfg  *store.Config
-	log  Logf
-	stop chan struct{}
-	done chan struct{} // closed when Shutdown completes
+	mu  sync.Mutex
+	cfg *store.Config
+	log Logf
+	// discover is the device-discovery hook used by findMouse: hidpp.Discover
+	// in production, a fake lineup in tests (review H1 acceptance). A field
+	// rather than a package var so tests inject it without global state.
+	discover func() ([]*hidpp.Device, bool, error)
+	stop     chan struct{}
+	done     chan struct{} // closed when Shutdown completes
 
 	// device (guarded by devMu)
 	devMu sync.Mutex
@@ -108,12 +112,13 @@ func New(cfg *store.Config, logf Logf) *Daemon {
 		logf = func(format string, args ...any) { log.Printf(format, args...) }
 	}
 	return &Daemon{
-		cfg:     cfg,
-		log:     logf,
-		stop:    make(chan struct{}),
-		done:    make(chan struct{}),
-		started: time.Now(),
-		devMode: byte(cfg.Mode),
+		cfg:      cfg,
+		log:      logf,
+		discover: hidpp.Discover,
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
+		started:  time.Now(),
+		devMode:  byte(cfg.Mode),
 	}
 }
 
@@ -481,7 +486,7 @@ func (d *Daemon) markOffline(err error) {
 // connectAsync performs discovery + initial state read outside the main
 // locks. On success it publishes state and applies the configured policy.
 func (d *Daemon) connectAsync() {
-	dev, err := findMouse()
+	dev, err := d.findMouse()
 	if err != nil {
 		d.mu.Lock()
 		d.connecting = false
@@ -544,9 +549,65 @@ func (d *Daemon) connectAsync() {
 	d.trayUpdate()
 }
 
-// findMouse scans for the Superstrike among Logitech hidraw devices.
-func findMouse() (*hidpp.Device, error) {
-	devs, permDenied, err := hidpp.Discover()
+// supportedIDentities lists the USB identities verified for the PRO X2
+// SUPERSTRIKE, taken from the node's sysfs HID_ID — never from the marketing
+// name or the feature set. Evidence (docs/reliability-pass.md, second pass
+// H1):
+//
+//   - 046d:40bd — wireless through the LIGHTSPEED receiver: the
+//     hid-logitech-dj child node, kernel name "Logitech X2 SUPERSTRIKE",
+//     HID++ 4.2 at device index 0x01 (kernel journal capture 2026-12-15;
+//     k4z-1337/linux-superstrike REVERSE_ENGINEERING.md notes).
+//   - 046d:c0a8 — wired USB, kernel name "Logitech PRO X2 SUPERSTRIKE"
+//     (kernel journal capture 2026-12-15 01:35:50).
+//
+// 046d:c54d is the LIGHTSPEED receiver itself — a transport, not the mouse —
+// and is deliberately not listed: it must never qualify.
+var supportedIDentities = []struct {
+	vid, pid uint16
+	what     string
+}{
+	{0x046D, 0x40BD, "wireless (LIGHTSPEED dj child)"},
+	{0x046D, 0xC0A8, "wired USB"},
+}
+
+// identitySupported reports whether a sysfs USB identity is one of the
+// verified PRO X2 SUPERSTRIKE identities. Unknown identities (0:0, e.g. an
+// unreadable sysfs) are never supported: discovery fails closed.
+func identitySupported(vid, pid uint16) bool {
+	for _, s := range supportedIDentities {
+		if vid == s.vid && pid == s.pid {
+			return true
+		}
+	}
+	return false
+}
+
+// describeDevs renders discovery candidates for diagnostics, e.g.
+// 046d:40bd "Logitech X2 SUPERSTRIKE".
+func describeDevs(devs []*hidpp.Device) string {
+	parts := make([]string, 0, len(devs))
+	for _, dev := range devs {
+		name := dev.Name
+		if name == "" {
+			name = "?"
+		}
+		parts = append(parts, fmt.Sprintf("%04x:%04x %q", dev.VendorID, dev.ProductID, name))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// findMouse scans for the Superstrike among Logitech hidraw devices and
+// returns the single identity-verified candidate. Selection is gated on the
+// sysfs USB identity (review H1): the receiver (046d:c54d) and every
+// unrelated mouse are ineligible no matter what their name or features
+// suggest, so an unrelated device can never win the comparison and receive
+// policy writes. Every handle that is not returned is closed before
+// returning (review M4): a rejected or ambiguous discovery must not leak
+// file descriptors. Ambiguity fails closed — with more than one verified
+// candidate the daemon refuses to guess which device to configure.
+func (d *Daemon) findMouse() (*hidpp.Device, error) {
+	devs, permDenied, err := d.discover()
 	if err != nil {
 		return nil, err
 	}
@@ -556,31 +617,36 @@ func findMouse() (*hidpp.Device, error) {
 		}
 		return nil, errors.New("no Logitech HID++ device answered")
 	}
-	// Score candidates: the mouse itself wins over the receiver; the analog
-	// feature identifies the Superstrike definitively.
-	best, bestScore := (*hidpp.Device)(nil), 1<<30
+
+	var eligible []*hidpp.Device
 	for _, dev := range devs {
-		up := strings.ToUpper(dev.Name)
-		score := 0
-		if strings.Contains(up, "SUPERSTRIK") { // firmware typo: SUPERSTRIKE/SUPERSTRIIKE
-			score += 6
-		}
-		if strings.Contains(up, "RECEIVER") {
-			score -= 4
-		}
-		if dev.Has(hidpp.FeatAnalogButtons) {
-			score += 8
-		}
-		if dev.Has(hidpp.FeatOnboardProfile) {
-			score += 4
-		}
-		if score > 0 && score < bestScore {
-			best, bestScore = dev, score
+		if identitySupported(dev.VendorID, dev.ProductID) {
+			eligible = append(eligible, dev)
 		}
 	}
-	if best == nil {
-		return nil, errors.New("no PRO X2 SUPERSTRIKE found among " + fmt.Sprint(len(devs)) + " Logitech device(s)")
+
+	// closeAll releases every opened handle except keep (nil closes all).
+	closeAll := func(keep *hidpp.Device) {
+		for _, dev := range devs {
+			if dev != keep {
+				dev.Close()
+			}
+		}
 	}
+
+	if len(eligible) == 0 {
+		closeAll(nil)
+		return nil, fmt.Errorf("no identity-verified PRO X2 SUPERSTRIKE among %d Logitech HID++ device(s) — supported identities: 046d:40bd (wireless), 046d:c0a8 (wired); found: %s",
+			len(devs), describeDevs(devs))
+	}
+	if len(eligible) > 1 {
+		closeAll(nil)
+		return nil, fmt.Errorf("ambiguous identity: %d identity-verified SUPERSTRIKE candidates (%s) — refusing to guess which device to configure",
+			len(eligible), describeDevs(eligible))
+	}
+
+	best := eligible[0]
+	closeAll(best)
 	return best, nil
 }
 
@@ -638,8 +704,8 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 
 	case "WriteProfile":
 		var p struct {
-			Slot  int           `json:"slot"`
-			Patch profilePatch  `json:"patch"`
+			Slot  int          `json:"slot"`
+			Patch profilePatch `json:"patch"`
 		}
 		if err := decode(params, &p); err != nil {
 			return nil, err
@@ -681,8 +747,8 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 
 	case "SetAnalog":
 		var p struct {
-			Button int         `json:"button"`
-			Set    analogSetP  `json:"set"`
+			Button int        `json:"button"`
+			Set    analogSetP `json:"set"`
 		}
 		if err := decode(params, &p); err != nil {
 			return nil, err

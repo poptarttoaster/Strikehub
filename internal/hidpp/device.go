@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -28,6 +29,11 @@ func Discover() (devices []*Device, permDenied bool, err error) {
 		if !strings.Contains(strings.ToUpper(hidID), logitechVendor) {
 			continue
 		}
+		// Identity for the daemon's candidate gate (review H1): parsed from
+		// sysfs, never from the name. A malformed or unreadable HID_ID leaves
+		// vid/pid at 0, which matches no supported identity — discovery then
+		// fails closed instead of guessing.
+		_, vid, pid, _ := parseHidID(hidID)
 		f, openErr := os.OpenFile(node, os.O_RDWR, 0)
 		if openErr != nil {
 			if os.IsPermission(openErr) {
@@ -55,6 +61,7 @@ func Discover() (devices []*Device, permDenied bool, err error) {
 			}
 			d.Timeout = 4 * time.Second // normal operations
 			d.Name = hidName
+			d.VendorID, d.ProductID = vid, pid
 			devices = append(devices, d)
 			break // one working index per node is enough
 		}
@@ -77,6 +84,23 @@ func sysfsInfo(base string) (id, name string) {
 		}
 	}
 	return id, name
+}
+
+// parseHidID splits a sysfs HID_ID value ("0003:046D:40BD") into bus, vendor
+// and product IDs. ok is false when the value is missing or malformed;
+// callers must treat a failed parse as "identity unknown", never as a match.
+func parseHidID(id string) (bus, vid, pid uint16, ok bool) {
+	parts := strings.Split(id, ":")
+	if len(parts) != 3 {
+		return 0, 0, 0, false
+	}
+	b, err1 := strconv.ParseUint(parts[0], 16, 16)
+	v, err2 := strconv.ParseUint(parts[1], 16, 16)
+	p, err3 := strconv.ParseUint(parts[2], 16, 16)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return 0, 0, 0, false
+	}
+	return uint16(b), uint16(v), uint16(p), true
 }
 
 // DeviceName reads the marketing name via feature 0x0005 (DeviceNameType),
