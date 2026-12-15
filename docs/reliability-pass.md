@@ -994,6 +994,74 @@ modified by any test (tests run against temp config dirs).
 
 ---
 
+### M3. Concurrent tray rebuilds can race and crash — FIXED
+
+**Status: confirmed at `c385d23`, still applies at `1cc3f6f`.** H1–H3,
+M2 and M1 did not touch the tray package. The reviewed shape still
+holds: `onReady` (fired by the backend on its own goroutine) and
+`Update`→`refreshMenu`→`buildMenu` could overlap; `buildMenu` wrote the
+item pointers (`battItem`, `statusItem`, `errItem`, `modeItem`, `sig`)
+outside the mutex that `applyInfo`-style readers take, and pinned
+`fyne.io/systray` v1.12.1 `ResetMenu` snapshots items and removes them
+— `Remove` closes the item's `ClickedCh`, so two overlapping resets
+could remove the same item and double-close its channel (a panic).
+
+**Implemented fix.** Per the acceptance criteria — readiness, builds,
+updates and teardown serialized; reentrant callbacks never hold a tray
+lock across daemon code:
+
+- New `backend` interface seam: every status-notifier operation
+  (`SetOnTapped`, `Run`, `SetIcon`, `SetTitle`, `SetTooltip`,
+  `ResetMenu`, `AddMenuItem`, `AddMenuItemCheckbox`, `AddSeparator`)
+  goes through it, plus a `menuEntry` seam for items (add child,
+  `Disable`, `SetTitle`, `Clicked`). `systrayBackend`/`systrayEntry`
+  adapt the pinned systray API unchanged; `New` wires the real backend,
+  so the public API and production behavior are untouched.
+- New `buildMu` serializes everything that touches the menu:
+  `onReady`, `refreshMenu` (the whole signature-check-and-rebuild, so
+  `sig` can no longer be published by one build while another resets)
+  and `Stop`'s teardown. `mu` now guards state and item pointers only.
+  The only lock nesting is buildMu→mu (and mu alone inside
+  `onExit`), so no inversion exists.
+- `onExit` deliberately does **not** take buildMu: the real backend
+  runs it synchronously inside `stop()`, which `Stop` holds buildMu
+  around — taking it there would deadlock. The exit path touches no
+  menu items, so `mu` suffices.
+- `refreshMenu` re-checks `ready` under buildMu before rebuilding, so
+  a teardown that lands mid-refresh cannot rebuild into a dead tray.
+- `watch(item, fn)` runs every callback **lock-free** (the watch
+  goroutine selects on `Clicked()`; the backend closing the channel on
+  removal ends it). A click handler that reenters daemon code — e.g.
+  "Reapply settings" → `daemon.reapply` → `trayUpdate` → `Update` —
+  never holds a tray lock across daemon code, and `Update` takes
+  buildMu only after the callback returns.
+
+**Test result.** `internal/tray/tray_test.go` (hermetic: `fakeBackend`
+/`fakeEntry` with an operation-log grammar, build gating via
+test-controlled channels, and `ResetMenu` closing `Clicked` channels to
+mirror systray's `Remove` — no session bus, no hardware): update
+before ready is buffered and applied on ready; **overlapping
+readiness/update** serialize without interleaved backend operations;
+concurrent updates never double-build or corrupt `sig`; **stop during
+a gated build** completes teardown safely; stop without run is a
+no-op; **callback reentry** (click handler calls `Update` from inside
+the watch goroutine) does not deadlock; unchanged signature skips the
+rebuild. All 7 pass under `go test -race ./internal/tray/` as well.
+Full `go build ./...`, `go vet ./...`, `go test ./...` and
+`go test -race ./...` green (run together with the M1 gate); both
+native builds compile — not installed, not run against the live
+setup. `gofmt` clean on every touched file.
+
+**Remaining limitation.** No physical tray-host claims: the fake
+backend reproduces the pinned systray's observable semantics (Removed
+items close `ClickedCh`; `ResetMenu` removes everything) but not its
+DBus internals. KDE Plasma XWayland tray/taskbar behavior is unchanged
+by construction — the production backend path is byte-identical to the
+previous direct calls — but a live tray-host smoke test was not run in
+this pass (live daemon untouched, per the pass constraints).
+
+---
+
 ## Rollback
 
 The live installation is untouched and remains the source of truth:
