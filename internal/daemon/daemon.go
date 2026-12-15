@@ -301,6 +301,11 @@ func (d *Daemon) connectAsync() {
 		d.setLastError("apply policy: " + perr.Error())
 		d.log("apply policy failed: %v", perr)
 	}
+	// applyPolicy may have changed what the device reports; refresh the live
+	// cache so GetState doesn't serve pre-apply values until the next poll.
+	if rerr := d.refreshLive(); rerr != nil {
+		d.log("live refresh after apply: %v", rerr)
+	}
 	d.trayUpdate()
 }
 

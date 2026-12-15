@@ -486,6 +486,11 @@ func (d *Daemon) setMode(mode int) error {
 			return perr
 		}
 	}
+	// A mode switch changes what the device reports (onboard profiles vs
+	// software settings); refresh the live cache immediately.
+	if rerr := d.refreshLive(); rerr != nil && !errors.Is(rerr, ErrNotConnected) {
+		d.log("live refresh after mode switch: %v", rerr)
+	}
 	d.trayUpdate()
 	return nil
 }
@@ -889,6 +894,11 @@ func (d *Daemon) writeProfile(slot int, patch profilePatch) error {
 		d.mu.Lock()
 		d.profiles = ps
 		d.mu.Unlock()
+	}
+	// A rate edit reloads the profile, which can change actuation/haptics and
+	// the active sector; re-read the live state so the cache stays honest.
+	if rerr := d.refreshLive(); rerr != nil {
+		d.log("live refresh after profile write: %v", rerr)
 	}
 	d.trayUpdate()
 	return nil
