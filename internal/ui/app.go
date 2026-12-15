@@ -7,12 +7,14 @@ package ui
 
 import (
 	"os"
+	"os/signal"
 	_ "embed"
 	"fmt"
 	"image"
 	"image/color"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -181,6 +183,13 @@ type App struct {
 	client  *api.Client
 	done    chan struct{}
 
+	// tray-first window control: the window starts hidden (no taskbar
+	// entry) and a private X connection turns the WM's minimize into
+	// hide-to-tray. xOnce starts the watcher at most once; xMu guards x.
+	xOnce sync.Once
+	xMu   sync.Mutex
+	x     *xctl
+
 	snapMu sync.Mutex
 	snap   stateSnapshot
 
@@ -289,7 +298,12 @@ func dumpWide(o fyne.CanvasObject, depth int) {
 	}
 }
 
-// Run builds and shows the window. It blocks until the window closes.
+// Run builds the window hidden — a tray-only start with no taskbar entry —
+// and blocks until the app quits. The window pops into the taskbar when
+// opened from the tray icon: the daemon signals this process (SIGUSR1) to
+// open it, and a GUI spawned as a fallback carries STRIKEHUB_SHOW=1 so it
+// shows itself straight away. With zero windows the Fyne main loop simply
+// waits, so the process idles in the tray.
 func Run() error {
 	a := &App{
 		client: api.NewClient(""),
@@ -324,8 +338,94 @@ func Run() error {
 			dumpWide(a.win.Content(), 0)
 		}()
 	}
-	a.win.ShowAndRun()
+	// Tell the daemon our pid so its tray "Open" can signal this process
+	// instead of spawning a duplicate window. Bounded retries cover a daemon
+	// that is still starting; if it never shows up we surface the window
+	// anyway so a manually-started GUI is not stranded without a tray.
+	go a.registerGUI()
+
+	// The daemon opens the window by signalling us; serve those for the whole
+	// run. showWindow is goroutine-safe (UI calls are marshalled to the GL
+	// thread, X fixups run on the private connection).
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGUSR1)
+	go func() {
+		for range sigCh {
+			a.showWindow()
+		}
+	}()
+
+	// A GUI the daemon spawned as a fallback (no window process was alive)
+	// was asked to show itself immediately.
+	if os.Getenv("STRIKEHUB_SHOW") != "" {
+		fyne.Do(a.showWindow)
+	}
+
+	a.fyneApp.Run()
 	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Tray-first window control
+// ---------------------------------------------------------------------------
+
+// showWindow pops the window into the taskbar and focuses it. It is safe to
+// call from any goroutine. The first call also attaches the minimize
+// watcher; later calls clear SKIP_TASKBAR/HIDDEN so the window manager
+// de-iconifies the window and the taskbar button comes back.
+func (a *App) showWindow() {
+	a.ensureXctl()
+	fyne.Do(func() {
+		a.win.Show()
+		a.win.RequestFocus()
+	})
+	if x := a.getXctl(); x != nil {
+		x.reveal()
+	}
+}
+
+// ensureXctl starts the minimize watcher once, off the main thread. The X
+// window only exists after the first Show, so startXctl polls for it; the
+// retries cover a transient failure to attach.
+func (a *App) ensureXctl() {
+	a.xOnce.Do(func() {
+		go func() {
+			for i := 0; i < 3; i++ {
+				x := startXctl("StrikeHub", func() {
+					fyne.Do(func() { a.win.Hide() })
+				})
+				if x != nil {
+					a.xMu.Lock()
+					a.x = x
+					a.xMu.Unlock()
+					return
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+		}()
+	})
+}
+
+func (a *App) getXctl() *xctl {
+	a.xMu.Lock()
+	defer a.xMu.Unlock()
+	return a.x
+}
+
+// registerGUI tells the daemon this process's pid so its tray "Open" entry
+// can signal us instead of spawning a duplicate window. Note: if the daemon
+// itself restarts while this GUI keeps running, the daemon forgets the pid
+// and its next "Open" spawns a second window — a rare corner, accepted.
+func (a *App) registerGUI() {
+	for i := 0; i < 10; i++ {
+		if err := a.client.Call("RegisterGUI", map[string]any{"pid": os.Getpid()}, nil); err == nil {
+			return
+		}
+		time.Sleep(time.Second)
+	}
+	// No daemon after 10s: no tray icon will ever signal us, so show the
+	// window anyway rather than stranding the user with an invisible app.
+	a.showWindow()
 }
 
 func (a *App) onTabSelected(ti *container.TabItem) {

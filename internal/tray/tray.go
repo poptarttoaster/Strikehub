@@ -83,6 +83,16 @@ func (t *Tray) Run() {
 	t.started = true
 	t.mu.Unlock()
 
+	// Tray-first behaviour: a left-click on the icon opens the window.
+	// systray flips ItemIsMenu to false once a tap handler is set, and
+	// Plasma then sends Activate on left-click instead of popping the menu;
+	// right-click still shows the registered dbusmenu (Plasma imports it
+	// directly, the ContextMenu() method is only a dbusmenu-less fallback),
+	// so the menu stays fully reachable.
+	if t.cb.Open != nil {
+		systray.SetOnTapped(t.cb.Open)
+	}
+
 	start, stop := systray.RunWithExternalLoop(t.onReady, t.onExit)
 	t.mu.Lock()
 	t.start = start

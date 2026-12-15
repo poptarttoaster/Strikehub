@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"strikehub/internal/hidpp"
@@ -77,6 +78,11 @@ type Daemon struct {
 	// tray
 	tr     *tray.Tray
 	trayOK bool
+
+	// guiPid is the pid of the running GUI window process (0 = none). The
+	// GUI registers it over the API; openGUI signals it instead of spawning
+	// a duplicate. Guarded by mu.
+	guiPid int
 
 	shutdownOnce sync.Once
 }
@@ -361,6 +367,19 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 
 	case "GetState":
 		return d.Snapshot(), nil
+
+	case "RegisterGUI":
+		var p struct {
+			Pid int `json:"pid"`
+		}
+		decode(params, &p)
+		if p.Pid <= 0 {
+			return nil, errors.New("RegisterGUI: missing pid")
+		}
+		d.mu.Lock()
+		d.guiPid = p.Pid
+		d.mu.Unlock()
+		return map[string]any{"registered": true}, nil
 
 	case "Rescan":
 		return d.rescan()
@@ -680,9 +699,39 @@ func modeName(mode int) string {
 	return "Onboard"
 }
 
-// openGUI launches the StrikeHub GUI next to the daemon binary (or on PATH),
-// detached from the daemon's process group.
+// openGUI brings up the control window. When a GUI process is already
+// running it is signalled (SIGUSR1) to pop its hidden window and focus it;
+// otherwise one is spawned and asked to show itself immediately.
 func (d *Daemon) openGUI() {
+	d.mu.Lock()
+	pid := d.guiPid
+	d.mu.Unlock()
+	if pid > 0 && processAlive(pid) {
+		err := syscall.Kill(pid, syscall.SIGUSR1)
+		if err == nil {
+			d.log("gui running (pid %d) — signalled to open window", pid)
+			return
+		}
+		d.log("signalling GUI pid %d failed: %v — launching a new one", pid, err)
+	}
+	d.spawnGUI()
+}
+
+// processAlive reports whether pid exists and accepts signals. spawnGUI
+// reaps its child, so a zombie never passes this check for a daemon-spawned
+// GUI; an externally-started one that died simply fails Signal(0).
+func processAlive(pid int) bool {
+	p, err := os.FindProcess(pid)
+	if err != nil {
+		return false
+	}
+	return p.Signal(syscall.Signal(0)) == nil
+}
+
+// spawnGUI launches the StrikeHub GUI next to the daemon binary (or on PATH),
+// detached from the daemon's process group, with STRIKEHUB_SHOW=1 so it shows
+// its window straight away.
+func (d *Daemon) spawnGUI() {
 	exe, err := os.Executable()
 	if err == nil {
 		candidate := filepath.Join(filepath.Dir(exe), "strikehub-gui")
@@ -698,12 +747,27 @@ func (d *Daemon) openGUI() {
 	}
 	cmd := exec.Command(bin)
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	cmd.Env = append(os.Environ(), "STRIKEHUB_SHOW=1")
 	if err := cmd.Start(); err != nil {
 		d.setLastError("GUI launch failed: " + err.Error())
 		d.log("gui launch failed: %v", err)
 		return
 	}
-	d.log("launched GUI: %s (pid %d)", bin, cmd.Process.Pid)
+	pid := cmd.Process.Pid
+	d.mu.Lock()
+	d.guiPid = pid
+	d.mu.Unlock()
+	// Reap the child so processAlive never sees a zombie, and forget its pid
+	// once it goes away (the GUI may also re-register a different one).
+	go func() {
+		_ = cmd.Wait()
+		d.mu.Lock()
+		if d.guiPid == pid {
+			d.guiPid = 0
+		}
+		d.mu.Unlock()
+	}()
+	d.log("launched GUI: %s (pid %d)", bin, pid)
 }
 
 func (d *Daemon) setLastError(msg string) {
