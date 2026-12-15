@@ -398,10 +398,57 @@ func (d *Daemon) pollLoop() {
 }
 
 func (d *Daemon) health() error {
-	return d.withDevice(func(dev *hidpp.Device) error {
+	if err := d.withDevice(func(dev *hidpp.Device) error {
 		_, err := dev.Ping()
 		return err
+	}); err != nil {
+		return err
+	}
+	d.detectPolicyReset()
+	return nil
+}
+
+// detectPolicyReset looks for a firmware configuration reset while the
+// daemon believes it is connected. The device is known to fall back to
+// Onboard mode when it re-enumerates over USB, and a mode change mid-
+// connection means the device no longer carries the desired configuration,
+// so the daemon corrects it by re-applying the policy with a fresh retry
+// cycle.
+//
+// Live values (DPI, report rate, analog settings, active sector) are
+// deliberately NOT compared here: the mouse changes those with its own
+// buttons, and re-applying the policy would fight the user — the 30 s
+// refreshLive poll keeps the caches honest instead. The mode is not
+// switchable from the mouse, so drift there can only be a reset.
+func (d *Daemon) detectPolicyReset() {
+	d.mu.Lock()
+	mode, connected := d.cfg.Mode, d.connected
+	d.mu.Unlock()
+	if !connected {
+		return
+	}
+	var cur byte
+	readErr := d.withDevice(func(dev *hidpp.Device) error {
+		c, err := dev.OnboardMode()
+		cur = c
+		return err
 	})
+	if readErr != nil {
+		return // transient read failure; the next health check retries
+	}
+	if int(cur) == mode {
+		return
+	}
+	d.log("firmware reset detected (device in %s mode, desired %s) — re-applying",
+		hidpp.OnboardModeName(cur), modeName(mode))
+	d.resetPending()
+	if warn, perr := d.applyPolicyTracked(); perr != nil {
+		if !errors.Is(perr, ErrNotConnected) {
+			d.setLastError("re-apply after reset: " + perr.Error())
+		}
+	} else if warn != "" {
+		d.setLastError(warn)
+	}
 }
 
 func (d *Daemon) markOffline(err error) {

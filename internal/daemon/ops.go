@@ -1315,18 +1315,20 @@ func (d *Daemon) restore(name string) error {
 		return err
 	}
 
-	d.mu.Lock()
-	d.cfg = &bf.Config
-	err = store.SaveConfig(d.cfg)
-	d.mu.Unlock()
-	if err != nil {
-		return err
+	// Recovery backup of the current state *before* anything is touched: if
+	// the restore is interrupted (bad sector, device vanishing mid-write)
+	// the user can roll back to exactly this state. Refusing the restore
+	// when the recovery backup cannot be created keeps that guarantee.
+	recPath, recErr := d.recoveryBackup()
+	if recErr != nil {
+		return fmt.Errorf("restore refused: could not create recovery backup of the current state (%v)", recErr)
 	}
 
+	// Onboard sectors first: flash writes are the risky part of a restore.
+	// Every sector is validated against the device before any write, and
+	// all writes happen in one device session, so a failure cannot leave
+	// the stored config changed while the device is half-restored.
 	if len(bf.Profiles) > 0 {
-		// Validate every sector against the device *before* writing any, so a
-		// bad backup cannot leave onboard memory half-restored. All writes
-		// happen in one device session.
 		aerr := d.withDevice(func(dev *hidpp.Device) error {
 			count := 0
 			if pi, err := dev.ProfileInfo(); err == nil {
@@ -1345,15 +1347,22 @@ func (d *Daemon) restore(name string) error {
 			}
 			for i, ps := range bf.Profiles {
 				if err := dev.WriteSectorRaw(ps.Sector, raws[i]); err != nil {
-					return fmt.Errorf("restore sector %d: %w", ps.Sector, err)
+					return fmt.Errorf("restore sector %d failed after %d earlier sector(s) were written: %w", ps.Sector, i, err)
 				}
 			}
 			return nil
 		})
 		if aerr != nil {
-			return aerr // config restored, but sectors failed or need the mouse
+			if errors.Is(aerr, ErrNotConnected) {
+				// Nothing was modified: the device is needed for the sector
+				// writes, and the config is only saved after they succeed.
+				return errors.New("restore needs the mouse for onboard sectors — reconnect and retry")
+			}
+			msg := aerr.Error() + fmt.Sprintf("; recovery backup of the pre-restore state: %s", recPath)
+			d.setLastError(msg)
+			return errors.New(msg)
 		}
-		// Re-read profiles and re-apply policy.
+		// Re-read profiles so the cache reflects the restored sectors.
 		_ = d.withDevice(func(dev *hidpp.Device) error {
 			if ps, err := dev.Profiles(); err == nil {
 				d.mu.Lock()
@@ -1362,6 +1371,19 @@ func (d *Daemon) restore(name string) error {
 			}
 			return nil
 		})
+	}
+
+	d.mu.Lock()
+	d.cfg = &bf.Config
+	err = store.SaveConfig(d.cfg)
+	d.mu.Unlock()
+	if err != nil {
+		// Sectors are already restored but the config write failed; the
+		// recovery backup holds the previous config for rollback.
+		msg := "restore: sectors written but config save failed: " + err.Error() +
+			fmt.Sprintf("; recovery backup: %s", recPath)
+		d.setLastError(msg)
+		return errors.New(msg)
 	}
 
 	d.resetPending()
@@ -1374,6 +1396,50 @@ func (d *Daemon) restore(name string) error {
 	}
 	d.trayUpdate()
 	return nil
+}
+
+// recoveryBackup snapshots the current config plus, when the device is
+// reachable, every onboard profile sector into a backup file. It is called
+// before a restore mutates anything so an interrupted restore can be rolled
+// back. With the device offline the snapshot is config-only (no sectors can
+// be read), which still covers the config part of a restore.
+func (d *Daemon) recoveryBackup() (string, error) {
+	d.mu.Lock()
+	connected := d.connected
+	profiles := append([]hidpp.Profile(nil), d.profiles...)
+	cfg := d.cfg
+	d.mu.Unlock()
+
+	var sectors []store.ProfileSector
+	if connected {
+		// Read every sector in one device session so the snapshot is a
+		// consistent picture and the handle cannot vanish mid-read.
+		aerr := d.withDevice(func(dev *hidpp.Device) error {
+			for _, p := range profiles {
+				raw, err := dev.ReadSector(p.Sector)
+				if err != nil {
+					return fmt.Errorf("read sector %d (slot %d): %w", p.Sector, p.Index, err)
+				}
+				sectors = append(sectors, store.ProfileSector{
+					Slot: p.Index, Sector: p.Sector, Enabled: p.Enabled, Name: p.Name,
+					RawB64: base64.StdEncoding.EncodeToString(raw),
+				})
+			}
+			return nil
+		})
+		if aerr != nil {
+			return "", aerr
+		}
+	}
+
+	d.mu.Lock()
+	path, err := store.SaveBackup(cfg, sectors)
+	d.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	d.log("recovery backup before restore: %s", path)
+	return path, nil
 }
 
 // ---------------------------------------------------------------------------

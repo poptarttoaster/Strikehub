@@ -166,11 +166,17 @@ type stateSnapshot struct {
 	Live             *liveView             `json:"live,omitempty"`
 	Analog           *analogView           `json:"analog,omitempty"`
 	Software         softwareState         `json:"software"`
-	LastError        string                `json:"lastError,omitempty"`
-	Warning          string                `json:"warning,omitempty"`
-	Autostart        bool                  `json:"autostart"`
-	Tray             bool                  `json:"tray"`
-	UptimeSec        int64                 `json:"uptimeSec"`
+	// Pending* mirror the daemon's desired-vs-confirmed state: the stored
+	// settings are not (yet) confirmed on the device, so the UI must not
+	// imply they are applied.
+	Pending      bool   `json:"pending,omitempty"`
+	PendingWhy   string `json:"pendingWhy,omitempty"`
+	PendingAfter int    `json:"pendingAttempts,omitempty"`
+	LastError    string `json:"lastError,omitempty"`
+	Warning      string `json:"warning,omitempty"`
+	Autostart    bool   `json:"autostart"`
+	Tray         bool   `json:"tray"`
+	UptimeSec    int64  `json:"uptimeSec"`
 }
 
 // ---------------------------------------------------------------------------
@@ -189,6 +195,13 @@ type App struct {
 	xOnce sync.Once
 	xMu   sync.Mutex
 	x     *xctl
+
+	// inTray is true while the window is hidden to the tray; shownOnce is
+	// true once the window has been surfaced at least once. Both are only
+	// touched on the GL thread (the fyne.Do closures and applySnapshot), so
+	// they need no mutex.
+	inTray    bool
+	shownOnce bool
 
 	snapMu sync.Mutex
 	snap   stateSnapshot
@@ -381,10 +394,22 @@ func (a *App) showWindow() {
 	fyne.Do(func() {
 		a.win.Show()
 		a.win.RequestFocus()
+		a.shownOnce = true
+		a.inTray = false
 	})
 	if x := a.getXctl(); x != nil {
 		x.reveal()
 	}
+}
+
+// trayActive reports whether the daemon currently has a tray host. Before
+// the first snapshot arrives this is false, which degrades to ordinary
+// minimize behavior: the window stays reachable instead of being hidden with
+// no tray icon to bring it back.
+func (a *App) trayActive() bool {
+	a.snapMu.Lock()
+	defer a.snapMu.Unlock()
+	return a.snap.Tray
 }
 
 // ensureXctl starts the minimize watcher once, off the main thread. The X
@@ -395,8 +420,11 @@ func (a *App) ensureXctl() {
 		go func() {
 			for i := 0; i < 3; i++ {
 				x := startXctl("StrikeHub", func() {
-					fyne.Do(func() { a.win.Hide() })
-				})
+					fyne.Do(func() {
+						a.win.Hide()
+						a.inTray = true
+					})
+				}, a.trayActive)
 				if x != nil {
 					a.xMu.Lock()
 					a.x = x
@@ -794,6 +822,15 @@ func (a *App) updateBanner(s stateSnapshot) {
 	switch {
 	case !s.Connected:
 		a.banner.SetText("⚠ Mouse not connected — changes are stored and will apply on connect.")
+	case s.Pending:
+		// Desired settings are stored but not confirmed on the device; the
+		// daemon is retrying with bounded backoff. Say so instead of
+		// implying the change took effect.
+		why := s.PendingWhy
+		if why == "" {
+			why = "apply failed or device unreachable"
+		}
+		a.banner.SetText("⚠ Settings not confirmed on device: " + why)
 	case s.Warning != "":
 		a.banner.SetText("⚠ " + s.Warning)
 	case s.LastError != "":

@@ -71,32 +71,42 @@ type xctl struct {
 	nameAt   C.Atom
 	utf8At   C.Atom
 	onHidden func() // called (watcher goroutine) after a minimize is detected
-	stop     chan struct{}
-	closed   bool
+	// allowHide reports whether hiding to the tray is safe right now (a tray
+	// host exists to bring the window back). Evaluated on the watcher
+	// goroutine; nil means "always allow". When it returns false the watcher
+	// leaves the window manager's ordinary iconified state alone — no
+	// SKIP_TASKBAR, no onHidden — so the taskbar button stays and the window
+	// remains reachable.
+	allowHide func() bool
+	stop      chan struct{}
+	closed    bool
 }
 
 // startXctl attaches to the top-level window named name and starts the
 // minimize watcher. It returns nil when no X display or no such window is
 // available, in which case the caller falls back to plain show/hide. onHidden
 // is invoked after the watcher re-asserts SKIP_TASKBAR so the caller can stop
-// rendering (Fyne Hide) and complete the hide-to-tray transition.
+// rendering (Fyne Hide) and complete the hide-to-tray transition. allowHide,
+// when non-nil, gates that transition: with no tray host available the
+// watcher must not hide the window (see the xctl field comment).
 //
 // The window must already exist (Fyne creates the X window lazily on the first
 // Show), so this is called right after the first show.
-func startXctl(name string, onHidden func()) *xctl {
+func startXctl(name string, onHidden func(), allowHide func() bool) *xctl {
 	dpy := C.XOpenDisplay(nil)
 	if dpy == nil {
 		return nil
 	}
 	x := &xctl{
-		dpy:      dpy,
-		stateAt:  xIntern(dpy, "_NET_WM_STATE"),
-		skipAt:   xIntern(dpy, "_NET_WM_STATE_SKIP_TASKBAR"),
-		hiddenAt: xIntern(dpy, "_NET_WM_STATE_HIDDEN"),
-		nameAt:   xIntern(dpy, "_NET_WM_NAME"),
-		utf8At:   xIntern(dpy, "UTF8_STRING"),
-		onHidden: onHidden,
-		stop:     make(chan struct{}),
+		dpy:       dpy,
+		stateAt:   xIntern(dpy, "_NET_WM_STATE"),
+		skipAt:    xIntern(dpy, "_NET_WM_STATE_SKIP_TASKBAR"),
+		hiddenAt:  xIntern(dpy, "_NET_WM_STATE_HIDDEN"),
+		nameAt:    xIntern(dpy, "_NET_WM_NAME"),
+		utf8At:    xIntern(dpy, "UTF8_STRING"),
+		onHidden:  onHidden,
+		allowHide: allowHide,
+		stop:      make(chan struct{}),
 	}
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
@@ -205,7 +215,15 @@ func (x *xctl) watch(fd int) {
 // EWMH ClientMessage KWin honors) when the window is iconified but still
 // shows a taskbar entry, then calls onHidden. onHidden runs outside the lock:
 // it marshals to the GL thread and must not deadlock against property calls.
+//
+// The allowHide gate is evaluated before the lock is taken: it reads app
+// state under a different mutex, and keeping the two locks unordered avoids
+// any lock-order coupling. A stale gate read is harmless — the next tick
+// re-evaluates. With no tray host the window is left in the WM's ordinary
+// iconified state (taskbar button intact, window reachable) instead of being
+// hidden with SKIP_TASKBAR, which would strand the user.
 func (x *xctl) checkState() {
+	allow := x.allowHide == nil || x.allowHide()
 	x.mu.Lock()
 	if x.closed {
 		x.mu.Unlock()
@@ -216,7 +234,7 @@ func (x *xctl) checkState() {
 		hidden = hidden || a == x.hiddenAt
 		skip = skip || a == x.skipAt
 	}
-	need := hidden && !skip
+	need := hidden && !skip && allow
 	if need {
 		C.sh_send_state(x.dpy, x.win, x.stateAt, 1, x.skipAt)
 	}

@@ -1,6 +1,7 @@
 package hidpp
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 	"time"
@@ -602,6 +603,12 @@ func (d *Device) patchProfileSector(sector int, mutate func(raw []byte) error) e
 	cp := append([]byte(nil), raw...)
 	if err := mutate(cp); err != nil {
 		return err
+	}
+	if bytes.Equal(cp, raw) {
+		// The patch changed nothing (e.g. the name or rate is already the
+		// requested value): skip the flash write and its verification
+		// read-back — onboard memory has finite wear cycles.
+		return nil
 	}
 	return d.writeSector(idx, sector, cp)
 }
