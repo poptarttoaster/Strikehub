@@ -94,6 +94,39 @@ func TestDeferredErrorType(t *testing.T) {
 	}
 }
 
+// TestDeferredScheduleArming covers the slow schedule a deferred apply
+// arms (review finding 5): the deferral marks the snapshot pending with its
+// reason, the re-check sits deferredRetry away instead of being due at
+// once, and pendingDue flips only once that schedule has elapsed.
+func TestDeferredScheduleArming(t *testing.T) {
+	d := silentDaemon(t)
+	d.notePendingDeferred("report rate 8000 Hz deferred")
+	s := d.Snapshot()
+	if !s.Pending || s.PendingWhy == "" {
+		t.Errorf("deferral must mark pending with a reason: %+v", s)
+	}
+	d.mu.Lock()
+	deferred := d.pendingDeferred
+	next := d.pendingNext
+	d.mu.Unlock()
+	if !deferred {
+		t.Error("deferral must set the deferred flag")
+	}
+	if until := time.Until(next); until < deferredRetry-time.Second || until > deferredRetry+time.Second {
+		t.Errorf("deferred re-check must be ~%v away, got %v", deferredRetry, until)
+	}
+	if due, _ := d.pendingDue(); due {
+		t.Error("a freshly armed deferral must not be due immediately")
+	}
+	// Once the schedule elapses the re-check is due with the reason.
+	d.mu.Lock()
+	d.pendingNext = time.Now().Add(-time.Second)
+	d.mu.Unlock()
+	if due, why := d.pendingDue(); !due || why == "" {
+		t.Errorf("elapsed deferral must be due with its reason: due=%v why=%q", due, why)
+	}
+}
+
 func TestRateInList(t *testing.T) {
 	wireless := []int{125, 250, 500, 1000, 2000, 4000, 8000}
 	wired := []int{125, 250, 500, 1000}
