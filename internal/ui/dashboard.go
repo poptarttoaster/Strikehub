@@ -255,12 +255,16 @@ func (a *App) buildIllustration() fyne.CanvasObject {
 		r    image.Rectangle
 		tap  func()
 	}{
-		{"Left click", frac(100, 44, 236, 300), func() { a.focusAnalog(0) }},
-		{"Right click", frac(244, 44, 380, 300), func() { a.focusAnalog(1) }},
-		{"Scroll wheel", frac(212, 136, 268, 242), func() { a.focusWheel() }},
-		{"Back button", frac(94, 360, 170, 600), func() { a.focusAssign(3) }},
-		{"Forward button", frac(310, 360, 386, 600), func() { a.focusAssign(4) }},
-		{"Sensor / DPI", frac(168, 430, 312, 580), func() { a.focusDPI() }},
+		// Rects measured on the 480x760 top-view photo: black button plate
+		// y 14-345 split at the centre seam, wheel housing centred on it,
+		// both side buttons on the left edge (front nub = Forward, rear nub
+		// = Back), palm centre over the G logo for sensor/DPI.
+		{"Left click", frac(94, 20, 234, 342), func() { a.focusAnalog(0) }},
+		{"Right click", frac(246, 20, 400, 342), func() { a.focusAnalog(1) }},
+		{"Scroll wheel", frac(204, 86, 276, 230), func() { a.focusWheel() }},
+		{"Forward button", frac(44, 158, 92, 240), func() { a.focusAssign(4) }},
+		{"Back button", frac(44, 244, 92, 322), func() { a.focusAssign(3) }},
+		{"Sensor / DPI", frac(140, 440, 340, 620), func() { a.focusDPI() }},
 	}
 	objs := []fyne.CanvasObject{art}
 	rects := []image.Rectangle{{Max: image.Pt(int(artW), int(artH))}}

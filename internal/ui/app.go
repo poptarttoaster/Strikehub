@@ -26,14 +26,19 @@ import (
 	"strikehub/internal/api"
 )
 
-//go:embed superstrike.svg
-var superstrikeSVG []byte
+// superstrike.png: device artwork trimmed from the official Logitech G PRO X2
+// SUPERSTRIKE press photo (top view), downscaled to 480x760 and given a soft
+// glow halo so it sits in the dark UI. Hotspot coords in dashboard.go share
+// this 480x760 space.
+//
+//go:embed superstrike.png
+var superstrikePNG []byte
 
 //go:embed icon.svg
 var iconSVG []byte
 
 var (
-	mouseRes = fyne.NewStaticResource("superstrike.svg", superstrikeSVG)
+	mouseRes = fyne.NewStaticResource("superstrike.png", superstrikePNG)
 	iconRes  = fyne.NewStaticResource("icon.svg", iconSVG)
 )
 
