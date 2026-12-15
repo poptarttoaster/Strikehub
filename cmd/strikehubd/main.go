@@ -7,9 +7,11 @@
 //	strikehubd [-socket /path/to/strikehub.sock] [-version]
 //
 // The daemon exits cleanly on SIGINT/SIGTERM, on "Quit" from the tray or the
-// API, and refuses to start twice: the API socket is probed before binding,
-// so a second daemon exits quietly instead of stealing the socket from a
-// live one (a stale socket file left by a crash is cleaned up instead).
+// API, and refuses to start twice: an OS-held instance lock (flock, fixed
+// per-user path) is taken before anything else starts, so a second daemon —
+// even one with a custom -socket path — exits with an error instead of
+// racing a live one's socket. A stale socket file left by a crash is cleaned
+// up under that lock.
 package main
 
 import (
@@ -50,13 +52,17 @@ func main() {
 
 	d := daemon.New(cfg, logger.Printf)
 
-	// Bind the API socket before touching the tray or the device: if another
-	// daemon already owns the socket we must not have started anything yet.
+	// Bind the API socket before touching the tray or the device: Serve takes
+	// the instance lock first, so if another daemon already owns this user's
+	// instance nothing has been started here yet.
 	_, shutdownAPI, err := api.Serve(*socketFlag, d.Handle)
 	if err != nil {
 		if errors.Is(err, api.ErrAlreadyRunning) {
-			fmt.Fprintf(os.Stderr, "strikehubd is already running (socket %s)\n", *socketFlag)
-			os.Exit(0)
+			// A refused second start is a failed start: exit nonzero so
+			// scripts and service managers can tell it apart from a clean
+			// run (review H3).
+			fmt.Fprintf(os.Stderr, "strikehubd: %v\n", err)
+			os.Exit(1)
 		}
 		logger.Fatalf("api: %v", err)
 	}

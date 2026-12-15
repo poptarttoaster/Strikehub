@@ -25,6 +25,7 @@ func testHandler(method string, params json.RawMessage) (any, error) {
 
 func serveTest(t *testing.T) (string, func()) {
 	t.Helper()
+	useTempRuntime(t) // lock + default paths stay inside the test's temp dir
 	sock := filepath.Join(t.TempDir(), "strikehub-test.sock")
 	_, shutdown, err := Serve(sock, testHandler)
 	if err != nil {
@@ -63,8 +64,10 @@ func TestServeClientRoundTrip(t *testing.T) {
 	}
 }
 
-// TestSingleInstance covers review finding 10: a second Serve against a live
-// socket must report ErrAlreadyRunning instead of stealing the socket.
+// TestSingleInstance covers review finding 10 and H3: a second Serve — even
+// against the same live socket — must report ErrAlreadyRunning instead of
+// stealing the socket. With the instance lock it is refused at the lock,
+// before the socket path is touched at all.
 func TestSingleInstance(t *testing.T) {
 	sock, shutdown := serveTest(t)
 	defer shutdown()
@@ -83,6 +86,7 @@ func TestSingleInstance(t *testing.T) {
 // file (dead listener, or a plain file) must not wedge a new daemon.
 func TestStaleSocketReplaced(t *testing.T) {
 	t.Run("leftover socket file", func(t *testing.T) {
+		useTempRuntime(t)
 		dir := t.TempDir()
 		sock := filepath.Join(dir, "stale.sock")
 		// A plain file at the socket path makes bind fail with EADDRINUSE
@@ -103,6 +107,7 @@ func TestStaleSocketReplaced(t *testing.T) {
 		}
 	})
 	t.Run("closed listener file", func(t *testing.T) {
+		useTempRuntime(t)
 		dir := t.TempDir()
 		sock := filepath.Join(dir, "dead.sock")
 		ln, err := net.Listen("unix", sock)

@@ -760,6 +760,84 @@ pending on evidence — not guessed here.
 
 ---
 
+### H3. A slow daemon can lose its socket to a second instance — FIXED
+
+**Status: confirmed at `c385d23`, still applies.** `internal/api` and
+`cmd/strikehubd` were untouched by H1/H2, so the reviewed lines still hold:
+
+- `api.Serve` decided ownership from one short read: `ProbeAlive` dialled
+  with a 400 ms timeout and made a single 512-byte read with a 600 ms
+  deadline. A timeout or a reply split across reads fell through to
+  `os.Remove` even while the other daemon still held the listener open —
+  the slow daemon lost its socket file to the starter.
+- There was no ownership lock at all: two daemons started simultaneously
+  raced on the socket path, and a second daemon started with a *custom*
+  `-socket` path never collided at all even though it would share the same
+  mouse device and config directory.
+- `main.go` exited **0** when another instance was already running, so
+  scripts and service managers could not tell a refused start from a clean
+  one.
+
+**Implemented fix.** OS-held ownership lock for the daemon lifetime:
+
+- `api.AcquireInstanceLock` takes an exclusive, non-blocking `flock` on a
+  **fixed per-user path** (`LockPath`: `$XDG_RUNTIME_DIR/strikehub.lock`,
+  falling back to `~/.config/strikehub/strikehub.lock` or the temp dir —
+  mirroring `SocketPath`'s resolution but with a constant name). The path
+  deliberately does not depend on `-socket`: two daemons with different
+  custom socket paths still serialize, because they share device and config
+  ownership. The kernel drops the lock when the process dies — even on
+  SIGKILL — so a crashed daemon never wedges the next start. The holder's
+  PID is recorded in the lock file (0600) for diagnostics; the file is
+  never unlinked (the lock lives on the inode; unlinking would race a
+  concurrent opener).
+- `Serve` takes the lock **first**, for the daemon's lifetime (released by
+  the returned shutdown func, after the socket file is removed). A second
+  instance — same path or custom path — is refused with `ErrAlreadyRunning`
+  before it touches anything. Stale-socket recovery (probe → remove →
+  rebind) therefore only ever runs under the lock: the only thing that can
+  own the path at that point is a dead process. A live server that still
+  answers a Ping (a foreign listener, or an older daemon without the lock)
+  is never stolen from. Socket stays 0600.
+- `ProbeAlive` hardened as defense in depth: it now accumulates reads
+  until the full reply (`"ok": true`) arrives, the peer closes, or the
+  deadline passes — a split or late reply can no longer be mistaken for
+  death by a single short read.
+- `main.go`: `ErrAlreadyRunning` now exits **1** (a refused second start is
+  a failed start), and the error names the guard that fired (lock holder
+  PID, or the answering socket).
+
+**Test result.** `internal/api/lock_test.go` (hermetic; `XDG_RUNTIME_DIR`
+redirected to a temp dir per test, no hardware, no real-user paths):
+instance-lock handover (second acquisition refused naming the holder PID;
+rejected attempt does not clobber the PID record; release hands over);
+concurrent startup on one path (exactly one wins and keeps serving, the
+other is refused); custom-path serialization (B refused while A holds the
+lock, B's socket file never created, B binds cleanly after handover);
+stale recovery only under the lock (stale file untouched while refused,
+recovered after handover); live split/slow reply not stolen (probe
+accumulates the two-write reply → `ErrAlreadyRunning`, socket file
+survives); socket and lock file both 0600; `LockPath` resolution mirrors
+`SocketPath` across all three fallbacks. Existing `api_test.go` tests keep
+passing under the lock (each test redirected to a temp runtime dir);
+`TestSingleInstance` now documents the refusal happening at the lock.
+Full `go build ./...`, `go vet ./...`, `go test ./...` and
+`go test -race ./...` green; both native builds (`strikehubd`,
+`strikehub-gui`) compile to `/tmp/opencode/h3-check/` — not installed, not
+run against the live setup.
+
+**Remaining limitation.** No physical-device or multi-process claims: the
+concurrency tests run in one process (flock semantics are kernel-enforced,
+but a two-process race on a real machine was not exercised). The lock is
+advisory — a second *older* build without the lock can still race the
+socket; the hardened `ProbeAlive` is the only guard there, and it now
+requires a complete reply before removing. `ErrAlreadyRunning` exiting 1
+changes the contract for anything that scripted "exit 0 = fine"; the
+autostart desktop entry and the tray are unaffected (neither inspects the
+exit code).
+
+---
+
 ## Rollback
 
 The live installation is untouched and remains the source of truth:

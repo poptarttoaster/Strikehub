@@ -47,14 +47,20 @@ func SocketPath() string {
 	return filepath.Join(home, ".config", "strikehub", "strikehub.sock")
 }
 
-// ErrAlreadyRunning is returned by Serve when the socket path is held by a
-// live daemon. Callers should exit quietly rather than treat it as a failure.
-var ErrAlreadyRunning = errors.New("API socket is held by a live StrikeHub daemon")
+// ErrAlreadyRunning is returned by AcquireInstanceLock and Serve when
+// another StrikeHub daemon already owns this user's instance: either the
+// OS-held instance lock is taken, or a live server answers on the socket
+// path. Callers should exit with a nonzero status — a refused second start
+// is a failed start, not a success.
+var ErrAlreadyRunning = errors.New("another StrikeHub daemon is already running")
 
 // ProbeAlive reports whether a live API server answers a Ping on socket.
 // It is used to tell "another daemon is running" apart from "a stale socket
 // file was left behind by a crash": only the latter may be removed and
-// rebound. Short timeouts keep daemon startup snappy.
+// rebound. The reply is read in full — a response split across reads or
+// arriving late must not be mistaken for a dead server (review H3: the old
+// single short read could fall through to os.Remove on a live listener).
+// Short timeouts keep daemon startup snappy.
 func ProbeAlive(socket string) bool {
 	conn, err := net.DialTimeout("unix", socket, 400*time.Millisecond)
 	if err != nil {
@@ -66,41 +72,87 @@ func ProbeAlive(socket string) bool {
 	if err != nil {
 		return false
 	}
+	// Accumulate reads until the full reply has arrived (marker seen), the
+	// peer closes, or the deadline passes. Checking only the first read
+	// would treat a split or delayed reply as death.
+	const marker = `"ok": true`
+	deadline := time.Now().Add(600 * time.Millisecond)
+	var got []byte
 	buf := make([]byte, 512)
-	_ = conn.SetReadDeadline(time.Now().Add(600 * time.Millisecond))
-	n, _ := conn.Read(buf)
-	return bytes.Contains(buf[:n], []byte(`"ok": true`))
+	for {
+		_ = conn.SetReadDeadline(deadline)
+		n, rerr := conn.Read(buf)
+		if n > 0 {
+			got = append(got, buf[:n]...)
+			if bytes.Contains(got, []byte(marker)) {
+				return true
+			}
+		}
+		if rerr != nil {
+			break // EOF or deadline: decide on what arrived
+		}
+	}
+	return bytes.Contains(got, []byte(marker))
 }
 
 // Serve starts the API server on a Unix socket. It returns the server and a
-// shutdown function that stops it and removes the socket file.
+// shutdown function that stops it, removes the socket file and releases the
+// instance lock.
 //
-// Single-instance handling: if the path is already in use the socket is
-// probed first. A live daemon answers → ErrAlreadyRunning (we never steal a
-// socket from a running instance). A dead one left a stale file → it is
-// removed and the bind retried once.
+// Single-instance handling (review H3): the OS-held instance lock
+// (AcquireInstanceLock, a fixed per-user flock) is taken FIRST, for the
+// daemon's lifetime. A second daemon — even one started with a different
+// custom socket path — is rejected with ErrAlreadyRunning before it can
+// touch anything. Stale-socket recovery below therefore only ever runs
+// under the lock: the only thing that can own the path at that point is a
+// dead process, so a live listener (or a slow, split API reply from one)
+// can never be mistaken for a stale file. A live server that still answers
+// a Ping (e.g. a foreign listener, or an older daemon without the lock) is
+// never stolen from.
 func Serve(socketPath string, h Handler) (*http.Server, func(), error) {
+	releaseLock, err := AcquireInstanceLock()
+	if err != nil {
+		return nil, nil, err
+	}
+	lockReleased := false
+	release := func() {
+		if !lockReleased {
+			lockReleased = true
+			releaseLock()
+		}
+	}
+
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0o755); err != nil {
+		release()
 		return nil, nil, err
 	}
 	ln, err := net.Listen("unix", socketPath)
 	if err != nil {
 		if !errors.Is(err, syscall.EADDRINUSE) {
+			release()
 			return nil, nil, err
 		}
+		// Under the instance lock: no other StrikeHub daemon can be
+		// starting. A live answer means something else owns the path —
+		// never steal it.
 		if ProbeAlive(socketPath) {
-			return nil, nil, ErrAlreadyRunning
+			release()
+			return nil, nil, fmt.Errorf("%w (socket %s answered a live server)", ErrAlreadyRunning, socketPath)
 		}
 		// Stale socket file from a previous run that died without cleanup.
+		// Recovery is safe here precisely because the lock is held.
 		if rerr := os.Remove(socketPath); rerr != nil && !os.IsNotExist(rerr) {
+			release()
 			return nil, nil, rerr
 		}
 		if ln, err = net.Listen("unix", socketPath); err != nil {
+			release()
 			return nil, nil, err
 		}
 	}
 	if err := os.Chmod(socketPath, 0o600); err != nil {
 		ln.Close()
+		release()
 		return nil, nil, err
 	}
 	// Remember the inode we bound so shutdown only removes our own socket
@@ -159,6 +211,9 @@ func Serve(socketPath string, h Handler) (*http.Server, func(), error) {
 		if cur := inodeOf(socketPath); cur != 0 && cur == ourInode {
 			os.Remove(socketPath)
 		}
+		// Hand the instance lock over last: a starter that arrives after
+		// shutdown finds the socket already gone and binds cleanly.
+		release()
 	}
 	return srv, shutdown, nil
 }
