@@ -709,8 +709,7 @@ func (d *Daemon) switchProfile(slot int) error {
 	if ls := d.lockedSlot(); ls != 0 && slot != ls {
 		return fmt.Errorf("profile lock is on (pinned to slot %d) — unlock it in StrikeHub to switch", ls)
 	}
-	sector, err := d.slotSector(slot)
-	if err != nil {
+	if err := d.validateSlot(slot); err != nil {
 		return err
 	}
 	d.devMu.Lock()
@@ -718,6 +717,10 @@ func (d *Daemon) switchProfile(slot int) error {
 	d.devMu.Unlock()
 	if dev == nil {
 		return ErrNotConnected
+	}
+	sector, err := d.slotSector(slot)
+	if err != nil {
+		return err
 	}
 	if err := dev.SetCurrentProfileSector(sector); err != nil {
 		return err
@@ -733,8 +736,7 @@ func (d *Daemon) switchProfile(slot int) error {
 }
 
 func (d *Daemon) readProfile(slot int) (any, error) {
-	sector, err := d.slotSector(slot)
-	if err != nil {
+	if err := d.validateSlot(slot); err != nil {
 		return nil, err
 	}
 	d.devMu.Lock()
@@ -742,6 +744,10 @@ func (d *Daemon) readProfile(slot int) (any, error) {
 	d.devMu.Unlock()
 	if dev == nil {
 		return nil, ErrNotConnected
+	}
+	sector, err := d.slotSector(slot)
+	if err != nil {
+		return nil, err
 	}
 	raw, err := dev.ReadSector(sector)
 	if err != nil {
@@ -755,16 +761,56 @@ func (d *Daemon) readProfile(slot int) (any, error) {
 		}
 	}
 	d.mu.Unlock()
+	prof := hidpp.DecodeProfile(sector, raw)
+	buttons := make([]buttonView, 0, 16)
+	for i := 0; i < 16; i++ {
+		a := prof.Buttons[i]
+		buttons = append(buttons, buttonView{
+			Index: i, Kind: kindName(a.Kind), Code: int(a.Code), Mods: int(a.Mods), Text: a.Describe(),
+		})
+	}
 	return map[string]any{
 		"profile": view,
+		"buttons": buttons,
 		"raw":     base64.StdEncoding.EncodeToString(raw),
 	}, nil
 }
 
+// buttonView is one decoded onboard button slot as served by ReadProfile.
+type buttonView struct {
+	Index int    `json:"index"`
+	Kind  string `json:"kind"`
+	Code  int    `json:"code"`
+	Mods  int    `json:"mods"`
+	Text  string `json:"text"`
+}
+
+func kindName(k hidpp.ButtonKind) string {
+	switch k {
+	case hidpp.ButtonMouse:
+		return "mouse"
+	case hidpp.ButtonKey:
+		return "key"
+	case hidpp.ButtonConsumer:
+		return "media"
+	case hidpp.ButtonFunction:
+		return "function"
+	case hidpp.ButtonDisabled:
+		return "disabled"
+	default:
+		return "raw"
+	}
+}
+
 func (d *Daemon) writeProfile(slot int, patch profilePatch) error {
-	sector, err := d.slotSector(slot)
-	if err != nil {
+	if err := d.validateSlot(slot); err != nil {
 		return err
+	}
+	d.devMu.Lock()
+	dev := d.dev
+	d.devMu.Unlock()
+	if dev == nil {
+		return ErrNotConnected
 	}
 	d.mu.Lock()
 	mode := d.cfg.Mode
@@ -772,12 +818,9 @@ func (d *Daemon) writeProfile(slot int, patch profilePatch) error {
 	if mode != store.ModeOnboard {
 		return errors.New("profile edits write onboard memory; switch to onboard mode first")
 	}
-
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev == nil {
-		return ErrNotConnected
+	sector, err := d.slotSector(slot)
+	if err != nil {
+		return err
 	}
 
 	if patch.Name != nil {

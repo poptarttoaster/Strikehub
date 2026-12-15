@@ -124,7 +124,7 @@ func rateByteForHz(hz int) (byte, bool) {
 
 // decodeProfile parses a sector into a Profile (without Index/Enabled, which
 // come from the control sector).
-func decodeProfile(sector int, raw []byte) Profile {
+func DecodeProfile(sector int, raw []byte) Profile {
 	p := Profile{Sector: sector, Raw: raw, ReportRate: raw[0], ReportRateHz: hzForRateByte(raw[0]), ResIndex: int(raw[1])}
 	for i := 0; i < 5; i++ {
 		p.DPI[i] = int(raw[3+i*2]) | int(raw[4+i*2])<<8 // little-endian
@@ -354,7 +354,7 @@ func (d *Device) Profiles() ([]Profile, error) {
 		if rerr != nil {
 			continue // skip a transiently-bad slot rather than show garbage
 		}
-		p := decodeProfile(h.Sector, raw)
+		p := DecodeProfile(h.Sector, raw)
 		p.Index = i + 1
 		p.Enabled = h.Enabled
 		out = append(out, p)
@@ -391,7 +391,7 @@ func (d *Device) ActiveProfile() (Profile, error) {
 	if err != nil {
 		return Profile{}, err
 	}
-	return decodeProfile(sector, raw), nil
+	return DecodeProfile(sector, raw), nil
 }
 
 // writeSector recomputes the CRC over a sector buffer and writes it back, then

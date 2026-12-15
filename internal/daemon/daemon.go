@@ -543,6 +543,20 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		}
 		return d.Snapshot(), nil
 
+	case "SetProfileButton":
+		var p struct {
+			Slot  int    `json:"slot"`
+			Index int    `json:"index"`
+			Kind  string `json:"kind"`
+			Code  int    `json:"code"`
+			Mods  int    `json:"mods"`
+		}
+		decode(params, &p)
+		if err := d.setProfileButton(p.Slot, p.Index, p.Kind, p.Code, p.Mods); err != nil {
+			return nil, err
+		}
+		return d.Snapshot(), nil
+
 	case "ListSoftwareProfiles":
 		return map[string]any{"profiles": d.listSoftwareProfiles()}, nil
 

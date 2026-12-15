@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"strikehub/internal/hidpp"
 	"strikehub/internal/store"
 )
 
@@ -116,13 +117,11 @@ func (d *Daemon) DuplicateProfile(src, dst int) error {
 	if err := d.validateSlot(dst); err != nil {
 		return err
 	}
-	srcSector, err := d.slotSector(src)
-	if err != nil {
-		return err
-	}
-	dstSector, err := d.slotSector(dst)
-	if err != nil {
-		return err
+	d.devMu.Lock()
+	dev := d.dev
+	d.devMu.Unlock()
+	if dev == nil {
+		return ErrNotConnected
 	}
 	d.mu.Lock()
 	mode := d.cfg.Mode
@@ -130,12 +129,13 @@ func (d *Daemon) DuplicateProfile(src, dst int) error {
 	if mode != store.ModeOnboard {
 		return errors.New("profile duplication writes onboard memory; switch to onboard mode first")
 	}
-
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev == nil {
-		return ErrNotConnected
+	srcSector, err := d.slotSector(src)
+	if err != nil {
+		return err
+	}
+	dstSector, err := d.slotSector(dst)
+	if err != nil {
+		return err
 	}
 
 	raw, err := dev.ReadSector(srcSector)
@@ -179,8 +179,7 @@ func (d *Daemon) DuplicateProfile(src, dst int) error {
 // ExportProfile renders one onboard profile as a portable JSON document
 // (base64 sector + metadata). The GUI saves it to a user-chosen file.
 func (d *Daemon) ExportProfile(slot int) (any, error) {
-	sector, err := d.slotSector(slot)
-	if err != nil {
+	if err := d.validateSlot(slot); err != nil {
 		return nil, err
 	}
 	d.devMu.Lock()
@@ -188,6 +187,10 @@ func (d *Daemon) ExportProfile(slot int) (any, error) {
 	d.devMu.Unlock()
 	if dev == nil {
 		return nil, ErrNotConnected
+	}
+	sector, err := d.slotSector(slot)
+	if err != nil {
+		return nil, err
 	}
 	raw, err := dev.ReadSector(sector)
 	if err != nil {
@@ -226,9 +229,11 @@ func (d *Daemon) ImportProfile(doc map[string]any, target int) error {
 	if err := d.validateSlot(target); err != nil {
 		return err
 	}
-	sector, err := d.slotSector(target)
-	if err != nil {
-		return err
+	d.devMu.Lock()
+	dev := d.dev
+	d.devMu.Unlock()
+	if dev == nil {
+		return ErrNotConnected
 	}
 	d.mu.Lock()
 	mode := d.cfg.Mode
@@ -236,11 +241,9 @@ func (d *Daemon) ImportProfile(doc map[string]any, target int) error {
 	if mode != store.ModeOnboard {
 		return errors.New("profile import writes onboard memory; switch to onboard mode first")
 	}
-	d.devMu.Lock()
-	dev := d.dev
-	d.devMu.Unlock()
-	if dev == nil {
-		return ErrNotConnected
+	sector, err := d.slotSector(target)
+	if err != nil {
+		return err
 	}
 	if err := dev.WriteSectorRaw(sector, raw); err != nil {
 		return err
@@ -367,6 +370,63 @@ func (d *Daemon) applySoftwareProfile(name string) error {
 				return aerr
 			}
 		}
+	}
+	d.trayUpdate()
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Button assignment (onboard profile sectors)
+// ---------------------------------------------------------------------------
+
+// setProfileButton reassigns one onboard button slot. kind is one of
+// mouse/key/media/function/disabled; code and mods carry the wire values.
+func (d *Daemon) setProfileButton(slot, index int, kind string, code, mods int) error {
+	if index < 0 || index > 15 {
+		return fmt.Errorf("button index %d out of range (0..15)", index)
+	}
+	if err := d.validateSlot(slot); err != nil {
+		return err
+	}
+	d.devMu.Lock()
+	dev := d.dev
+	d.devMu.Unlock()
+	if dev == nil {
+		return ErrNotConnected
+	}
+	d.mu.Lock()
+	mode := d.cfg.Mode
+	d.mu.Unlock()
+	if mode != store.ModeOnboard {
+		return errors.New("button assignment writes onboard memory; switch to onboard mode first")
+	}
+	sector, err := d.slotSector(slot)
+	if err != nil {
+		return err
+	}
+
+	var a hidpp.ButtonAction
+	switch kind {
+	case "mouse":
+		a.Kind, a.Code = hidpp.ButtonMouse, uint16(code)
+	case "key":
+		a.Kind, a.Mods, a.Code = hidpp.ButtonKey, byte(mods), uint16(code)
+	case "media":
+		a.Kind, a.Code = hidpp.ButtonConsumer, uint16(code)
+	case "function":
+		a.Kind, a.Code = hidpp.ButtonFunction, uint16(code)
+	case "disabled":
+		a.Kind = hidpp.ButtonDisabled
+	default:
+		return fmt.Errorf("unknown button kind %q", kind)
+	}
+	if err := dev.SetProfileButton(sector, index, a); err != nil {
+		return err
+	}
+	if ps, perr := dev.Profiles(); perr == nil {
+		d.mu.Lock()
+		d.profiles = ps
+		d.mu.Unlock()
 	}
 	d.trayUpdate()
 	return nil
