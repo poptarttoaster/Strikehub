@@ -1709,6 +1709,30 @@ what the hardware actually did:
   came from our 15-byte page step overlapping the device's 16-byte pages.
   Fixed and hermetically tested; the log/label/tray title now show the
   correct name after the daemon re-swap.
+- **Write battery** (~18:50–18:53, user-approved, RPC-driven, GUI watched):
+  - **(a) Onboard profile round-trip — slot 5: PASS.** Mode 2→1→2 via
+    `SetMode`; slot 5 (disabled, not active) dpiX 1200→1300, device read-back
+    1300, restored 1200, name/enabled/dpiY untouched; mode restored.
+    Observation: during the onboard window the device reported the active
+    onboard profile's stored analog settings (actuation 5, rapid 2, haptics 3)
+    instead of software's 1/1/2 — the mouse running its own stored profile is
+    the mode working as intended, and the switch back re-applied the software
+    settings including the user's 1 kHz rate.
+  - **(b) Analog set round-trip on L: PASS.** rapid 1→3 and haptics 2→4
+    confirmed on device read-back with zero warnings (first-attempt
+    confirmation, no retry churn); restored to 1/1/2; right button untouched
+    throughout.
+  - **(c) M6 off-request: PASS.** `rapidOff: true` returned ok with no
+    warning and no error; the rapid write was skipped — device rapid stayed
+    at 1, unchanged (no level-0 attempt, no rejection, no retry churn; the
+    journal stayed quiet); the off intent persisted to config.json (the
+    device view still derives rapidOff from the device level, so it reads
+    unchanged); clearing the flag resumed the rapid write at the stored
+    level and config returned to exact baseline.
+- **GUI process note**: the GUI process was found exited before the battery —
+  clean exit, no crash, no coredump (the window-close path; its liveness was
+  not confirmed between the 18:40 relaunch and the 18:45 daemon stop).
+  Relaunched from a fresh build for observation.
 
 ## Rollback
 
