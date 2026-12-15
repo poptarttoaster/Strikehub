@@ -20,6 +20,7 @@ import (
 	"fyne.io/fyne/v2/canvas"
 	"fyne.io/fyne/v2/container"
 	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/driver/desktop"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 
@@ -627,8 +628,22 @@ func (h *hotspot) Tapped(*fyne.PointEvent) {
 
 func (h *hotspot) TappedSecondary(*fyne.PointEvent) {}
 
-func (h *hotspot) Hovered(entered bool) {
-	if entered {
+// Fyne only routes pointer-hover events to objects implementing
+// desktop.Hoverable, so the highlight rides MouseIn/MouseOut.
+var _ desktop.Hoverable = (*hotspot)(nil)
+
+func (h *hotspot) MouseIn(*desktop.MouseEvent) {
+	h.setHover(true)
+}
+
+func (h *hotspot) MouseMoved(*desktop.MouseEvent) {}
+
+func (h *hotspot) MouseOut() {
+	h.setHover(false)
+}
+
+func (h *hotspot) setHover(on bool) {
+	if on {
 		h.rect.FillColor = color.NRGBA{0x5B, 0xC0, 0xFF, 0x26}
 	} else {
 		h.rect.FillColor = color.NRGBA{0x5B, 0xC0, 0xFF, 0x00}
