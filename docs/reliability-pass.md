@@ -1685,7 +1685,8 @@ exact-page-length case, including the requested offset sequence.
 ## Physical pass log (2026-12-15, user-assisted)
 
 Results observed on the live device (wireless `046d:40bd` over receiver
-`046d:c54d`, then wired `046d:c0a8`), with the session recorder running.
+`046d:c54d`, wired `046d:c0a8`, then wireless again for the idle-sleep
+observation), with the session recorder running.
 Fake-device results live in the per-finding entries above; this section is
 what the hardware actually did:
 
@@ -1733,6 +1734,22 @@ what the hardware actually did:
   clean exit, no crash, no coredump (the window-close path; its liveness was
   not confirmed between the 18:40 relaunch and the 18:45 daemon stop).
   Relaunched from a fresh build for observation.
+- **Idle sleep/wake observation** (~18:52–19:05, wireless `046d:40bd` over
+  receiver `046d:c54d`; user swapped wired→wireless so the mouse would idle):
+  left alone, the mouse idle-slept on its own after ~7 min. Sleep detection at
+  18:59:42 — the daemon's idempotent read returned a transient `device error
+  0x08 (busy)` (feature idx 0x00 fn 0x01) and marked the device lost; the
+  recorder's `conn` flipped true→false the same second. The daemon then polled
+  discovery at ~16 s intervals ("no Logitech HID++ device answered") for ~5 min
+  with bounded backoff and **no churn**. The user woke the mouse (moved it);
+  at 19:05:15 the daemon reconnected on the next discovery tick (`connected:
+  PRO X2 SUPERSTRIKE … mode Onboard` — the known re-enumeration reset) and
+  re-applied the stored Software mode + settings (anaL/R 1/1/2) within ~2 s
+  (19:05:17). Battery 96 %, `charging: false` (wireless, no cable); `lastError`
+  and `warning` empty throughout. **Pass.** The `0x08 busy` here was a
+  legitimate sleep-detection trigger on a genuinely absent device — the
+  reconnect was clean, with no transient-busy churn — so **finding #13 remains
+  OPEN / unreproduced**.
 
 ## Rollback
 
