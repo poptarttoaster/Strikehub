@@ -133,10 +133,12 @@ poll-test lifecycle tests (fake-daemon pattern reused here).
 - `gofmt -l` over the touched files: clean. `go build ./...`, `go vet ./...`:
   clean. `go test -count=1 ./...` and `go test -race -count=1 ./...`: all
   packages ok (2026-12-16). `git diff --check`: clean.
-- Live: `bin/strikehub-gui` rebuilt from HEAD and relaunched with
-  `STRIKEHUB_SHOW=1` (PID 122403 at handoff time); its bytes match the
-  running process (`sha256 /proc/<pid>/exe` equals the binary's). The daemon
-  service was **not** restarted (source unchanged); device stayed connected.
+- Live: `bin/strikehub-gui` was rebuilt from the tab-merge commit and
+  relaunched with `STRIKEHUB_SHOW=1` (PID 122403 at handoff time); at ship
+  time its bytes matched the running process. The binaries in this package
+  were rebuilt from the review HEAD afterwards — the only changes since
+  are this documentation (see §8). The daemon service was **not**
+  restarted (source unchanged); device stayed connected.
 - Visual: window screenshots confirm nav without Haptics, the Gaming tab in
   the required order, working scroll, and the user's own live values intact
   (actuation 1 / rapid 1 / haptics 2, bunny-hop window 150, surface Auto).
@@ -175,10 +177,14 @@ git diff --check
 
 ## 8. Build artifacts at handoff time
 
-- `bin/strikehub-gui` — sha256
-  `c247d2d8c8ea6b527366d350f871008e3d2ce36faaebaf09dce5d64dd72c171d`
-  (identical to the running GUI process's executable).
-- `bin/strikehubd` — sha256
-  `df91602bab9f72724cf1899840921b0b62f1248b76dbf25250ec909dd3880ef8`
-  (rebuilt from HEAD; the running daemon service keeps its previous inode
-  until the next restart — daemon source is unchanged by this work).
+- `bin/strikehub-gui` and `bin/strikehubd` in this package were rebuilt
+  from a clean tree at the commit the tarball was made from. Go stamps
+  each binary with the revision it was built from (`buildvcs`), so file
+  hashes track the exact commit: the GUI build running in the live window
+  is the earlier tab-merge build (identical source code — the only
+  differences since are documentation), and the running daemon service
+  keeps its previous inode until the next restart (daemon source is
+  unchanged by this work).
+- Package contents: the full working tree including `.git` (complete
+  commit history), the built binaries in `bin/`, and this document at
+  `docs/handoff-gaming-tab-merge.md`.
