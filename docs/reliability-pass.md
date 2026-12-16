@@ -1682,6 +1682,57 @@ the page size; hermetic coverage in devicename_test.go pins the exact
 hardware case, a three-page name (no boundary duplication), and the
 exact-page-length case, including the requested offset sequence.
 
+## Review follow-up findings (second batch, 2026-12-15)
+
+Three findings from the review follow-up after the first batch was
+committed. Same ground rules: hermetic tests only, focused patches, and the
+live installation stays on its build until the batch is complete and
+user-approved.
+
+### H-restore-coverage. A restore can overwrite sectors the recovery snapshot never captured — FIXED
+
+**Status: confirmed in code at `e043607`.** `restoreSectors`
+(internal/daemon/ops.go) builds its recovery snapshot from `Profiles()`,
+but `hidpp.Device.Profiles` skips any slot whose sector read fails
+(`continue` on a bad read — internal/hidpp/profile.go), so the snapshot can
+silently miss sectors. A backup whose targets include such a sector would
+be written to flash with no recoverable copy of its pre-restore state, and
+the mid-write recovery message would point at a backup that does not cover
+the damaged sector.
+
+**Fix.** A coverage gate now runs after the snapshot read and before the
+recovery file is saved and before the first hardware write. Every target
+(slot, sector) in the document must be covered by a snapshot entry with
+(a) the same sector, (b) a matching slot-to-sector mapping (the snapshot's
+slot for that sector equals the document's slot), (c) a full-sector-size
+payload, and (d) a valid trailing CRC (`hidpp.VerifySectorCRC`). A miss
+refuses the restore with an error naming the slot and sector, zero writes,
+and no recovery file — a refused restore touches neither device nor disk.
+Valid partial v1 backups keep working: the gate only refuses when a target
+sector is genuinely uncovered.
+
+**Test result.** Hermetic only (fake sector device; no hardware):
+`internal/daemon/restore_test.go` adds
+`TestRestoreRefusesWhenSnapshotMissesTargetSector` — the reproduced case:
+5-slot layout, `Profiles()` returns only sector 1, the backup carries a
+CRC-valid sector 2 → refusal naming slot/sector, zero `WriteSectorRaw`
+calls, zero control-sector writes, no recovery file, config directory
+untouched. `TestRestoreRefusesOnBadSnapshotSector` covers a corrupt snapshot
+payload (CRC mismatch) and a slot/sector mapping disagreement.
+`TestRestoreMidWriteFailureReportsRecovery` now covers every target sector
+in its snapshot fixture and asserts the recovery backup holds the
+pre-restore contents of all three target sectors (coverage assertions),
+while still pinning the mid-write failure reporting. The existing preflight,
+enable-flag, ordering and config-only tests stay green unchanged. `gofmt`
+clean on the touched files; `git diff --check`, `go build ./...`,
+`go vet ./...`, `go test -count=1 ./...` and `go test -race -count=1 ./...`
+green.
+
+**Remaining limitation.** No physical-device claims — the gate is verified
+only against the fake sector device, never against the live mouse.
+
+---
+
 ## Physical pass log (2026-12-15, user-assisted)
 
 Results observed on the live device (wireless `046d:40bd` over receiver

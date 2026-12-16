@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -274,13 +275,140 @@ func TestRestorePreflightInfoUnreadableRejected(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// H-restore-coverage: the recovery snapshot must cover every target sector
+// ---------------------------------------------------------------------------
+
+// TestRestoreRefusesWhenSnapshotMissesTargetSector pins review
+// H-restore-coverage with the reproduced case: a 5-slot layout where
+// Profiles() returns only sector 1 (the other slots were skipped, e.g. by a
+// transiently-bad read) while the backup carries a CRC-valid sector 2. The
+// restore must be refused before any hardware write: the error names the
+// missing slot and sector, zero sectors are written, and no recovery file is
+// created — a refused restore touches nothing.
+func TestRestoreRefusesWhenSnapshotMissesTargetSector(t *testing.T) {
+	dir := useTempConfig(t)
+	f := &fakeSectorDev{
+		info: hidpp.ProfileInfo{SectorSize: h2SectorSize, Count: 5},
+		profiles: []hidpp.Profile{
+			{Index: 1, Sector: 1, Enabled: true, Raw: fixtureSector(h2SectorSize, 1)},
+			// Sectors 2..5: Profiles() skipped them — no recoverable copy.
+		},
+	}
+	d := silentDaemon(t)
+	bf := &store.BackupFile{
+		Kind:    "strikehub-backup",
+		Version: 1,
+		Config:  *store.DefaultConfig(),
+		Profiles: []store.ProfileSector{
+			fixtureProfileSlot(1, 1, true, h2SectorSize, 1),
+			fixtureProfileSlot(2, 2, true, h2SectorSize, 2), // valid CRC, no snapshot copy
+		},
+	}
+
+	recPath, err := d.restoreSectors(f, bf)
+	if err == nil {
+		t.Fatal("restore proceeded although the snapshot misses target sector 2")
+	}
+	for _, want := range []string{"restore refused", "sector 2", "slot 2", "zero writes"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error should name the missing sector/slot (%q), got: %v", want, err)
+		}
+	}
+	if len(f.writes) != 0 {
+		t.Errorf("coverage refusal must mean zero writes, got %v", f.writes)
+	}
+	if len(f.enabled) != 0 {
+		t.Errorf("coverage refusal must mean zero control-sector writes, got %v", f.enabled)
+	}
+	if recPath != "" {
+		t.Errorf("a refused restore must not create a recovery backup, got %s", recPath)
+	}
+	entries, rerr := os.ReadDir(dir)
+	if rerr != nil {
+		t.Fatalf("read config dir: %v", rerr)
+	}
+	if len(entries) != 0 {
+		t.Errorf("refused restore must touch nothing on disk, dir has %v", entries)
+	}
+}
+
+// TestRestoreRefusesOnBadSnapshotSector: the snapshot covers the target
+// sector but not with usable content — a corrupted payload (CRC mismatch) or
+// a disagreeing slot/sector mapping must refuse the restore too, naming the
+// slot and sector, with zero writes and no recovery file.
+func TestRestoreRefusesOnBadSnapshotSector(t *testing.T) {
+	newDoc := func(slot, sector int) *store.BackupFile {
+		return &store.BackupFile{
+			Kind:    "strikehub-backup",
+			Version: 1,
+			Config:  *store.DefaultConfig(),
+			Profiles: []store.ProfileSector{
+				fixtureProfileSlot(slot, sector, true, h2SectorSize, 2),
+			},
+		}
+	}
+
+	t.Run("corrupt snapshot payload", func(t *testing.T) {
+		useTempConfig(t)
+		bad := fixtureSector(h2SectorSize, 4)
+		bad[100] ^= 0xFF // corrupt the payload after its CRC was computed
+		f := &fakeSectorDev{
+			info: hidpp.ProfileInfo{SectorSize: h2SectorSize, Count: 5},
+			profiles: []hidpp.Profile{
+				{Index: 2, Sector: 2, Enabled: true, Raw: bad},
+			},
+		}
+		d := silentDaemon(t)
+		recPath, err := d.restoreSectors(f, newDoc(2, 2))
+		if err == nil {
+			t.Fatal("restore proceeded on a corrupt recovery snapshot")
+		}
+		for _, want := range []string{"restore refused", "sector 2", "slot 2", "CRC", "zero writes"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error should name the corrupt snapshot sector (%q), got: %v", want, err)
+			}
+		}
+		if len(f.writes) != 0 || recPath != "" {
+			t.Errorf("corrupt-snapshot refusal must mean zero writes and no recovery file (writes %v, rec %q)", f.writes, recPath)
+		}
+	})
+
+	t.Run("slot/sector mapping mismatch", func(t *testing.T) {
+		useTempConfig(t)
+		f := &fakeSectorDev{
+			info: hidpp.ProfileInfo{SectorSize: h2SectorSize, Count: 5},
+			profiles: []hidpp.Profile{
+				// The device maps sector 3 to slot 3; the document claims slot 2.
+				{Index: 3, Sector: 3, Enabled: true, Raw: fixtureSector(h2SectorSize, 3)},
+			},
+		}
+		d := silentDaemon(t)
+		recPath, err := d.restoreSectors(f, newDoc(2, 3))
+		if err == nil {
+			t.Fatal("restore proceeded on a slot/sector mapping mismatch")
+		}
+		for _, want := range []string{"restore refused", "mapping mismatch", "slot 2", "sector 3", "zero writes"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error should name the mapping mismatch (%q), got: %v", want, err)
+			}
+		}
+		if len(f.writes) != 0 || recPath != "" {
+			t.Errorf("mapping refusal must mean zero writes and no recovery file (writes %v, rec %q)", f.writes, recPath)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
 // H2 acceptance 2: mid-write failure produces a precise recovery message
 // ---------------------------------------------------------------------------
 
 // TestRestoreMidWriteFailureReportsRecovery: the third sector write fails;
 // the error states exactly what was written, what failed and where the
 // recovery backup of the pre-restore state lives — and that backup really
-// exists and holds the pre-restore snapshot.
+// exists and holds the pre-restore snapshot. The snapshot covers every
+// target sector (the coverage gate of review H-restore-coverage lets the
+// restore through), so the mid-write failure reporting is exercised, not a
+// pre-write refusal.
 func TestRestoreMidWriteFailureReportsRecovery(t *testing.T) {
 	useTempConfig(t)
 	injected := errors.New("device error 0x08 (busy)")
@@ -288,6 +416,8 @@ func TestRestoreMidWriteFailureReportsRecovery(t *testing.T) {
 		info: hidpp.ProfileInfo{SectorSize: h2SectorSize, Count: 5},
 		profiles: []hidpp.Profile{
 			{Index: 1, Sector: 1, Enabled: true, Raw: fixtureSector(h2SectorSize, 9)},
+			{Index: 2, Sector: 2, Enabled: true, Raw: fixtureSector(h2SectorSize, 8)},
+			{Index: 3, Sector: 3, Enabled: true, Raw: fixtureSector(h2SectorSize, 7)},
 		},
 		writeErr: map[int]error{3: injected},
 	}
@@ -329,13 +459,37 @@ func TestRestoreMidWriteFailureReportsRecovery(t *testing.T) {
 	if _, serr := os.Stat(recPath); serr != nil {
 		t.Errorf("recovery backup file missing: %v", serr)
 	}
-	// The recovery backup holds the pre-restore snapshot, readable and valid.
+	// Coverage assertion (review H-restore-coverage): the recovery backup
+	// holds the pre-restore snapshot of every target sector — including the
+	// two sectors the restore already overwrote — with the device's original
+	// contents, so the mid-write state is fully recoverable.
 	got, lerr := store.LoadBackup(filepath.Base(recPath))
 	if lerr != nil {
 		t.Fatalf("recovery backup unreadable: %v", lerr)
 	}
-	if len(got.Profiles) != 1 || got.Profiles[0].Sector != 1 || !got.Profiles[0].Enabled {
-		t.Errorf("recovery backup should hold the pre-restore sector snapshot: %+v", got.Profiles)
+	if len(got.Profiles) != 3 {
+		t.Fatalf("recovery backup should cover all 3 target sectors, got %+v", got.Profiles)
+	}
+	for i, want := range []struct {
+		slot, sector int
+		seed         byte
+	}{
+		{1, 1, 9}, {2, 2, 8}, {3, 3, 7},
+	} {
+		ps := got.Profiles[i]
+		if ps.Slot != want.slot || ps.Sector != want.sector {
+			t.Errorf("recovery snapshot entry %d: got slot %d sector %d, want slot %d sector %d",
+				i, ps.Slot, ps.Sector, want.slot, want.sector)
+			continue
+		}
+		raw, derr := base64.StdEncoding.DecodeString(ps.RawB64)
+		if derr != nil {
+			t.Errorf("recovery snapshot sector %d: bad base64: %v", want.sector, derr)
+			continue
+		}
+		if !bytes.Equal(raw, fixtureSector(h2SectorSize, want.seed)) {
+			t.Errorf("recovery snapshot sector %d does not hold the pre-restore contents", want.sector)
+		}
 	}
 }
 

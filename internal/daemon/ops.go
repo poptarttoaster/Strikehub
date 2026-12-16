@@ -1549,13 +1549,18 @@ func preflightRestore(bf *store.BackupFile, info hidpp.ProfileInfo) ([][]byte, e
 //  1. layout metadata (ProfileInfo) — required, never optional;
 //  2. full preflight — any invalid sector anywhere means zero writes;
 //  3. recovery snapshot of the current state (CRC-checked reads via
-//     Profiles), written to a backup file only once the document is known
-//     good, so a refused restore touches nothing;
-//  4. data-sector writes;
-//  5. enabled flags — they live in the control sector, not in the data
+//     Profiles);
+//  4. coverage gate — every target sector must be covered by a readable,
+//     CRC-valid copy of the current state before anything is written
+//     (review H-restore-coverage); a miss refuses the restore with zero
+//     writes and no recovery file;
+//  5. the snapshot is written to a backup file only once the document is
+//     known good and fully covered, so a refused restore touches nothing;
+//  6. data-sector writes;
+//  7. enabled flags — they live in the control sector, not in the data
 //     sectors, so SetProfileEnabled writes them separately, and only where
 //     they differ (flash wear);
-//  6. profile-cache refresh from the device.
+//  8. profile-cache refresh from the device.
 //
 // Errors after the recovery backup exists carry its path, so the caller can
 // report exactly where the pre-restore state can be rolled back to.
@@ -1576,6 +1581,39 @@ func (d *Daemon) restoreSectors(dev sectorDevice, bf *store.BackupFile) (string,
 	enabledBySlot := make(map[int]bool, len(current))
 	for _, p := range current {
 		enabledBySlot[p.Index] = p.Enabled
+	}
+
+	// Coverage gate (review H-restore-coverage): the recovery snapshot must
+	// hold the original, CRC-valid contents of every sector the restore is
+	// about to overwrite, and the snapshot's slot-to-sector mapping must
+	// agree with the document's. Profiles() silently skips a slot it cannot
+	// read, so a miss means the pre-restore state of that sector is not
+	// recoverable — refuse before the first hardware write, naming the slot
+	// and sector, with zero writes and no recovery file.
+	for _, ps := range bf.Profiles {
+		var snap *hidpp.Profile
+		for i := range current {
+			if current[i].Sector == ps.Sector {
+				snap = &current[i]
+				break
+			}
+		}
+		if snap == nil {
+			return "", fmt.Errorf("restore refused: recovery snapshot has no readable copy of sector %d (slot %d) — its pre-restore state cannot be recovered; zero writes performed",
+				ps.Sector, ps.Slot)
+		}
+		if snap.Index != ps.Slot {
+			return "", fmt.Errorf("restore refused: slot-to-sector mapping mismatch — the document maps slot %d to sector %d, but the device maps sector %d to slot %d; zero writes performed",
+				ps.Slot, ps.Sector, ps.Sector, snap.Index)
+		}
+		if len(snap.Raw) != info.SectorSize {
+			return "", fmt.Errorf("restore refused: sector %d (slot %d) of the recovery snapshot is %d bytes, device sector size is %d — zero writes performed",
+				ps.Sector, ps.Slot, len(snap.Raw), info.SectorSize)
+		}
+		if verr := hidpp.VerifySectorCRC(snap.Raw); verr != nil {
+			return "", fmt.Errorf("restore refused: sector %d (slot %d) of the recovery snapshot failed CRC verification (%v) — zero writes performed",
+				ps.Sector, ps.Slot, verr)
+		}
 	}
 
 	d.mu.Lock()
