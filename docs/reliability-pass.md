@@ -1849,6 +1849,25 @@ verified against fake socketpair devices, never against the live mouse.
 The live daemon was not restarted for this change, and the polling rate
 stays at the user's 1 kHz setting.
 
+### Review sign-off and first push (2026-12-15, user-approved)
+
+Astra's review of this second batch (H-restore-coverage,
+M-instance-lock, M-transient-lookup-errors) signed off on `548cfcf`;
+the user approved the push. `main` was pushed to `origin` as a
+fast-forward `c385d23..548cfcf` — **21 commits** (18 first-batch +
+3 follow-up fixes) — and the remote verified at the same SHA.
+
+With the first push, the L3 CI workflow ran end-to-end for the first
+time: GitHub Actions run #1 (`.github/workflows/ci.yml`, job
+`build-test`) on `548cfcf` completed **green** on `ubuntu-latest` in
+~3m45s — native deps, build (including the cgo GUI/tray), vet, test and
+race all pass on the runner. The pending item "CI end-to-end validation
+requires a first push" is now closed; the run covers exactly the
+committed tree, no local-only build differences (the author's
+machine-local icon overlay is not committed).
+
+Docs-only commit; no code, tests, daemon or device behavior changed.
+
 ---
 
 ## Physical pass log (2026-12-15, user-assisted)
