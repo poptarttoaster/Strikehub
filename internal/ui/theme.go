@@ -49,7 +49,10 @@ func (accentTheme) Color(name fyne.ThemeColorName, _ fyne.ThemeVariant) color.Co
 	case theme.ColorNameButton:
 		return rgb(0x262930)
 	case theme.ColorNameInputBackground:
-		return rgb(0x202329)
+		// A recessed well: clearly darker than the panel fill (panelFill)
+		// so entries and dropdowns read as distinct controls instead of
+		// meshing into the card.
+		return rgb(0x121419)
 	case theme.ColorNameInputBorder:
 		return rgb(0x343841)
 	case theme.ColorNameForeground:

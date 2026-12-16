@@ -16,8 +16,8 @@ import (
 // buttons, feature 0x1B0C), the scroll-wheel bunny-hop filter (0x80E0),
 // the gaming-surface mode (ModeStatus 0x8090) and the lift-off distance
 // (sensor feature 0x2202 fn6). It is one scrollable tab ordered Click
-// settings → Scroll wheel (BHOP) → Sensor (gaming surface mode +
-// lift-off distance). The bunny hop, surface and LOD settings are
+// settings → Scroll wheel (BHOP) → Sensor (lift-off distance + gaming
+// surface mode). The bunny hop, surface and LOD settings are
 // software-mode features — in onboard mode the daemon refuses the write
 // (host features with no verified onboard encoding), so the hints point at
 // the mode selector.
@@ -38,6 +38,15 @@ var surfaceModeNames = []string{"Auto", "On", "Off"}
 // set" (the daemon removes the preference; the device keeps its current
 // lift-off distance), 1..3 = the wire levels matching hidpp.LOD*.
 var lodNames = []string{"Do not set", "Low", "Medium", "High"}
+
+// featureLabel is a control-row label carrying a feature's real name: high
+// importance renders it in the accent colour (ColorNamePrimary) so the row
+// stands out from the muted hint text instead of blending into the card.
+func featureLabel(s string) *widget.Label {
+	l := widget.NewLabel(s)
+	l.Importance = widget.HighImportance
+	return l
+}
 
 func (a *App) buildGaming() fyne.CanvasObject {
 	a.updaters = append(a.updaters, a.updateGaming)
@@ -118,10 +127,10 @@ func (a *App) buildGaming() fyne.CanvasObject {
 	a.lodHint = wrapText(widget.NewLabel("Loading…"))
 	a.lodHint.TextStyle = fyne.TextStyle{Italic: true}
 	sensorCard := panel("Sensor", "", container.NewVBox(
-		container.NewBorder(nil, nil, widget.NewLabel("Gaming surface mode"), nil, a.surfaceSel),
-		a.surfaceHint,
-		container.NewBorder(nil, nil, widget.NewLabel("Lift-off distance"), nil, a.lodSel),
+		container.NewBorder(nil, nil, featureLabel("Lift-Off Distance"), nil, a.lodSel),
 		a.lodHint,
+		container.NewBorder(nil, nil, featureLabel("Gaming Surface Mode"), nil, a.surfaceSel),
+		a.surfaceHint,
 	))
 
 	return container.NewVScroll(container.NewPadded(container.NewVBox(

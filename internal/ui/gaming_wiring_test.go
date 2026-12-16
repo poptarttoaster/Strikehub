@@ -8,6 +8,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/widget"
 )
 
 // TestGamingWiring is hermetic (no device, no window run): it drives the
@@ -161,6 +162,64 @@ func TestGamingWiring(t *testing.T) {
 	waitPollCond(t, 3*time.Second, "all mutate goroutines to finish applying", func() bool {
 		return applied.Load() == 4
 	})
+}
+
+// TestSensorRowOrder pins the Sensor card's layout: the lift-off distance
+// row comes before the gaming surface row, and both rows carry the
+// feature's real name as a high-importance label — rendered in the accent
+// colour by accentTheme — so the names stand out from the hint text.
+func TestSensorRowOrder(t *testing.T) {
+	_, client := newFakePollDaemon(t)
+	a := newPollTestApp(t, client)
+
+	sc, ok := a.tabs.Items[3].Content.(*container.Scroll)
+	if !ok {
+		t.Fatalf("Gaming tab content: got %T, want *container.Scroll", a.tabs.Items[3].Content)
+	}
+	var labels []*widget.Label
+	collectLabels(sc.Content, &labels)
+
+	lodIdx, surfIdx := -1, -1
+	for i, l := range labels {
+		switch l.Text {
+		case "Lift-Off Distance":
+			lodIdx = i
+		case "Gaming Surface Mode":
+			surfIdx = i
+		}
+	}
+	if lodIdx < 0 || surfIdx < 0 {
+		var got []string
+		for _, l := range labels {
+			got = append(got, l.Text)
+		}
+		t.Fatalf("sensor row labels missing: got %v", got)
+	}
+	if lodIdx > surfIdx {
+		t.Errorf("lift-off distance row must come before gaming surface mode: lod at %d, surface at %d", lodIdx, surfIdx)
+	}
+	for _, i := range []int{lodIdx, surfIdx} {
+		if got := labels[i].Importance; got != widget.HighImportance {
+			t.Errorf("label %q: Importance = %v, want widget.HighImportance", labels[i].Text, got)
+		}
+	}
+}
+
+// collectLabels walks a widget tree collecting labels in tree order. Every
+// layout container in the tab (VBox, Padded, Stack, Border) is a plain
+// *fyne.Container whose children live in Objects; the scroll wrapper
+// exposes its child as Content.
+func collectLabels(obj fyne.CanvasObject, out *[]*widget.Label) {
+	switch o := obj.(type) {
+	case *widget.Label:
+		*out = append(*out, o)
+	case *fyne.Container:
+		for _, c := range o.Objects {
+			collectLabels(c, out)
+		}
+	case *container.Scroll:
+		collectLabels(o.Content, out)
+	}
 }
 
 // assertBodyNum checks that a request-body field holds the wanted number.
