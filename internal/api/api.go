@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -30,8 +31,8 @@ import (
 type Handler func(method string, params json.RawMessage) (any, error)
 
 type response struct {
-	OK     bool `json:"ok"`
-	Result any  `json:"result,omitempty"`
+	OK     bool   `json:"ok"`
+	Result any    `json:"result,omitempty"`
 	Error  string `json:"error,omitempty"`
 }
 
@@ -95,9 +96,13 @@ func ProbeAlive(socket string) bool {
 	return bytes.Contains(got, []byte(marker))
 }
 
-// Serve starts the API server on a Unix socket. It returns the server and a
-// shutdown function that stops it, removes the socket file and releases the
-// instance lock.
+// Serve starts the API server on a Unix socket. It returns the server, a
+// stopAPI function that stops API work (server shutdown + removal of our own
+// socket file) while KEEPING the instance lock, and a separate releaseLock
+// function that hands the instance lock over. Callers must run their hardware
+// shutdown between the two: the lock is what serializes daemons for one user,
+// and a replacement must be refused until this daemon's device is fully shut
+// down (review M-instance-lock). releaseLock is idempotent.
 //
 // Single-instance handling (review H3): the OS-held instance lock
 // (AcquireInstanceLock, a fixed per-user flock) is taken FIRST, for the
@@ -108,52 +113,50 @@ func ProbeAlive(socket string) bool {
 // dead process, so a live listener (or a slow, split API reply from one)
 // can never be mistaken for a stale file. A live server that still answers
 // a Ping (e.g. a foreign listener, or an older daemon without the lock) is
-// never stolen from.
-func Serve(socketPath string, h Handler) (*http.Server, func(), error) {
+// never stolen from. On every error path the lock is released here before
+// Serve returns, so a failed start never wedges the next one.
+func Serve(socketPath string, h Handler) (*http.Server, func(), func(), error) {
 	releaseLock, err := AcquireInstanceLock()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	lockReleased := false
+	var releaseOnce sync.Once
 	release := func() {
-		if !lockReleased {
-			lockReleased = true
-			releaseLock()
-		}
+		releaseOnce.Do(releaseLock)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0o755); err != nil {
 		release()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	ln, err := net.Listen("unix", socketPath)
 	if err != nil {
 		if !errors.Is(err, syscall.EADDRINUSE) {
 			release()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		// Under the instance lock: no other StrikeHub daemon can be
 		// starting. A live answer means something else owns the path —
 		// never steal it.
 		if ProbeAlive(socketPath) {
 			release()
-			return nil, nil, fmt.Errorf("%w (socket %s answered a live server)", ErrAlreadyRunning, socketPath)
+			return nil, nil, nil, fmt.Errorf("%w (socket %s answered a live server)", ErrAlreadyRunning, socketPath)
 		}
 		// Stale socket file from a previous run that died without cleanup.
 		// Recovery is safe here precisely because the lock is held.
 		if rerr := os.Remove(socketPath); rerr != nil && !os.IsNotExist(rerr) {
 			release()
-			return nil, nil, rerr
+			return nil, nil, nil, rerr
 		}
 		if ln, err = net.Listen("unix", socketPath); err != nil {
 			release()
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 	if err := os.Chmod(socketPath, 0o600); err != nil {
 		ln.Close()
 		release()
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	// Remember the inode we bound so shutdown only removes our own socket
 	// file, never a replacement another process may have created meanwhile.
@@ -204,18 +207,19 @@ func Serve(socketPath string, h Handler) (*http.Server, func(), error) {
 		}
 	}()
 
-	shutdown := func() {
+	// stopAPI stops API work and removes our own socket file, but keeps the
+	// instance lock: hardware shutdown still has to finish before the lock
+	// may be handed over (review M-instance-lock). The caller runs
+	// releaseLock last, after the device is closed.
+	stopAPI := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		srv.Shutdown(ctx)
 		if cur := inodeOf(socketPath); cur != 0 && cur == ourInode {
 			os.Remove(socketPath)
 		}
-		// Hand the instance lock over last: a starter that arrives after
-		// shutdown finds the socket already gone and binds cleanly.
-		release()
 	}
-	return srv, shutdown, nil
+	return srv, stopAPI, release, nil
 }
 
 // inodeOf returns the inode of path (0 when stat fails), used to verify that

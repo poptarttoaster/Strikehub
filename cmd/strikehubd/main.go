@@ -10,8 +10,10 @@
 // API, and refuses to start twice: an OS-held instance lock (flock, fixed
 // per-user path) is taken before anything else starts, so a second daemon —
 // even one with a custom -socket path — exits with an error instead of
-// racing a live one's socket. A stale socket file left by a crash is cleaned
-// up under that lock.
+// racing a live one's socket. The lock is held until the device shutdown
+// finishes (API stop → hardware shutdown → lock release), so a replacement
+// is refused even while shutdown is still running. A stale socket file left
+// by a crash is cleaned up under that lock.
 package main
 
 import (
@@ -54,8 +56,9 @@ func main() {
 
 	// Bind the API socket before touching the tray or the device: Serve takes
 	// the instance lock first, so if another daemon already owns this user's
-	// instance nothing has been started here yet.
-	_, shutdownAPI, err := api.Serve(*socketFlag, d.Handle)
+	// instance nothing has been started here yet. On every error path Serve
+	// releases the lock itself, so a failed start never wedges the next one.
+	_, stopAPI, releaseLock, err := api.Serve(*socketFlag, d.Handle)
 	if err != nil {
 		if errors.Is(err, api.ErrAlreadyRunning) {
 			// A refused second start is a failed start: exit nonzero so
@@ -80,7 +83,26 @@ func main() {
 		logger.Printf("shutdown requested via tray/API")
 	}
 
-	shutdownAPI()
-	d.Shutdown()
+	shutdownOrder(stopAPI, d.Shutdown, releaseLock)
 	logger.Printf("bye")
+}
+
+// shutdownOrder tears the daemon down in the one order that keeps the
+// instance lock until the hardware is fully shut down (review M-instance-lock):
+// stop API work first, then shut the device down (close its handle, stop its
+// loops), and only then release the instance lock. A replacement daemon that
+// starts while hardware shutdown is still running is refused with
+// ErrAlreadyRunning instead of opening the same mouse underneath us; a
+// replacement that arrives after the lock is handed over finds the socket
+// already gone and binds cleanly.
+//
+// On the tray/API quit path the device shutdown already ran on the requester's
+// goroutine before main woke (Daemon.Shutdown closes done only after the
+// device is closed and the tray stopped), so shutdownHardware here is a
+// sync.Once no-op and the order is unchanged. On the signal path this is the
+// only shutdown.
+func shutdownOrder(stopAPI, shutdownHardware, releaseLock func()) {
+	stopAPI()
+	shutdownHardware()
+	releaseLock()
 }

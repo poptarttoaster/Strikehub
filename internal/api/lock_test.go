@@ -68,8 +68,8 @@ func TestServeConcurrentStartup(t *testing.T) {
 	sock := filepath.Join(t.TempDir(), "strikehub.sock")
 
 	type outcome struct {
-		shutdown func()
-		err      error
+		cleanup func()
+		err     error
 	}
 	results := make(chan outcome, 2)
 	var wg sync.WaitGroup
@@ -77,8 +77,8 @@ func TestServeConcurrentStartup(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, sd, err := Serve(sock, testHandler)
-			results <- outcome{shutdown: sd, err: err}
+			_, stopAPI, releaseLock, err := Serve(sock, testHandler)
+			results <- outcome{cleanup: func() { stopAPI(); releaseLock() }, err: err}
 		}()
 	}
 	wg.Wait()
@@ -97,7 +97,7 @@ func TestServeConcurrentStartup(t *testing.T) {
 	if !winnerFound {
 		t.Fatal("one concurrent startup must win the lock")
 	}
-	defer winner.shutdown()
+	defer winner.cleanup()
 	if len(refusals) != 1 || !errors.Is(refusals[0], ErrAlreadyRunning) {
 		t.Errorf("the other startup must be refused with ErrAlreadyRunning, got: %v", refusals)
 	}
@@ -123,26 +123,32 @@ func TestServeCustomPathsShareLock(t *testing.T) {
 		t.Fatalf("lock path should be the fixed runtime-dir path, got %s (want %s)", got, want)
 	}
 
-	_, shutdownA, err := Serve(sockA, testHandler)
+	_, stopA, releaseA, err := Serve(sockA, testHandler)
 	if err != nil {
 		t.Fatalf("Serve A: %v", err)
 	}
 	// B, with a different custom path, is refused by the same lock.
-	_, _, err = Serve(sockB, testHandler)
+	_, _, _, err = Serve(sockB, testHandler)
 	if !errors.Is(err, ErrAlreadyRunning) {
 		t.Errorf("custom-path B must be refused while A holds the lock, got: %v", err)
 	}
 	if _, serr := os.Lstat(sockB); serr == nil {
 		t.Error("refused B must not have created its socket file")
 	}
-	shutdownA()
+	stopA()
+	// The lock survives A's API stop: B is still refused until it is
+	// released (review M-instance-lock).
+	if _, _, _, err = Serve(sockB, testHandler); !errors.Is(err, ErrAlreadyRunning) {
+		t.Errorf("custom-path B must be refused while A's lock is held after API stop, got: %v", err)
+	}
+	releaseA()
 
 	// Handover: B now binds cleanly at its custom path.
-	_, shutdownB, err := Serve(sockB, testHandler)
+	_, stopB, releaseB, err := Serve(sockB, testHandler)
 	if err != nil {
 		t.Fatalf("Serve B after handover: %v", err)
 	}
-	defer shutdownB()
+	defer func() { stopB(); releaseB() }()
 	if err := NewClient(sockB).Call("Ping", nil, nil); err != nil {
 		t.Errorf("B after handover: %v", err)
 	}
@@ -163,7 +169,7 @@ func TestStaleRecoveryOnlyUnderLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireInstanceLock: %v", err)
 	}
-	_, _, serr := Serve(sock, testHandler)
+	_, _, _, serr := Serve(sock, testHandler)
 	if !errors.Is(serr, ErrAlreadyRunning) {
 		release()
 		t.Fatalf("Serve while the lock is held must be refused, got: %v", serr)
@@ -174,11 +180,11 @@ func TestStaleRecoveryOnlyUnderLock(t *testing.T) {
 	}
 	release()
 
-	_, shutdown, err := Serve(sock, testHandler)
+	_, stopAPI, releaseLock, err := Serve(sock, testHandler)
 	if err != nil {
 		t.Fatalf("Serve under the lock after handover: %v", err)
 	}
-	defer shutdown()
+	defer func() { stopAPI(); releaseLock() }()
 	if err := NewClient(sock).Call("Ping", nil, nil); err != nil {
 		t.Errorf("server behind recovered stale file: %v", err)
 	}
@@ -218,7 +224,7 @@ func TestLiveSplitReplyNotStolen(t *testing.T) {
 		}
 	}()
 
-	_, _, serr := Serve(sock, testHandler)
+	_, _, _, serr := Serve(sock, testHandler)
 	if !errors.Is(serr, ErrAlreadyRunning) {
 		t.Errorf("a live server must not be stolen, got: %v", serr)
 	}
@@ -232,11 +238,11 @@ func TestLiveSplitReplyNotStolen(t *testing.T) {
 func TestSocketStaysPrivate(t *testing.T) {
 	useTempRuntime(t)
 	sock := filepath.Join(t.TempDir(), "strikehub.sock")
-	_, shutdown, err := Serve(sock, testHandler)
+	_, stopAPI, releaseLock, err := Serve(sock, testHandler)
 	if err != nil {
 		t.Fatalf("Serve: %v", err)
 	}
-	defer shutdown()
+	defer func() { stopAPI(); releaseLock() }()
 
 	st, serr := os.Lstat(sock)
 	if serr != nil {
@@ -283,4 +289,43 @@ func TestLockPathResolution(t *testing.T) {
 			t.Errorf("LockPath = %s, want %s", got, want)
 		}
 	})
+}
+
+// TestServeStopKeepsLockUntilReleased pins review M-instance-lock at the API
+// layer: Serve's stop function stops API work and removes the socket file but
+// keeps the instance lock — a replacement daemon is refused until the caller
+// explicitly releases it (in the daemon: only after hardware shutdown). The
+// release function is idempotent.
+func TestServeStopKeepsLockUntilReleased(t *testing.T) {
+	useTempRuntime(t)
+	sock := filepath.Join(t.TempDir(), "strikehub.sock")
+	_, stopAPI, releaseLock, err := Serve(sock, testHandler)
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+
+	// While serving, a second instance is refused at the lock.
+	if _, rerr := AcquireInstanceLock(); !errors.Is(rerr, ErrAlreadyRunning) {
+		t.Errorf("second instance must be refused while serving, got %v", rerr)
+	}
+
+	stopAPI()
+
+	// API work stopped and the socket file gone, but the lock is still held:
+	// a replacement arriving mid-hardware-shutdown must be refused.
+	if _, rerr := AcquireInstanceLock(); !errors.Is(rerr, ErrAlreadyRunning) {
+		t.Errorf("instance lock must survive the API stop, got %v", rerr)
+	}
+	if _, serr := os.Lstat(sock); !os.IsNotExist(serr) {
+		t.Errorf("stopAPI should have removed the socket file, lstat err = %v", serr)
+	}
+
+	releaseLock()
+	releaseLock() // idempotent: no panic, no double hand-over
+
+	re, err := AcquireInstanceLock()
+	if err != nil {
+		t.Fatalf("lock must be acquirable after release: %v", err)
+	}
+	re()
 }

@@ -1733,6 +1733,60 @@ only against the fake sector device, never against the live mouse.
 
 ---
 
+### M-instance-lock. The instance lock was released before hardware shutdown finished — FIXED
+
+**Status: confirmed at `e043607`.** `api.Serve` returned a single shutdown
+closure that stopped the API server, removed the socket file and released
+the per-user instance lock in one step, and `main.go` called it before
+`d.Shutdown()`. On the signal path (SIGINT/SIGTERM) the lock was therefore
+handed over while the device shutdown was still pending: a replacement
+daemon could start in that window, take the lock, and open the same mouse
+while the old daemon was still closing its device handle and stopping its
+loops.
+
+**Fix.** `api.Serve` now returns `(*http.Server, stopAPI, releaseLock,
+error)`: `stopAPI` stops API work and removes only our own socket file
+(inode-checked) but keeps the instance lock; `releaseLock` is a separate,
+idempotent function the caller invokes last. `main.go` extracts the
+teardown order into `shutdownOrder(stopAPI, shutdownHardware, releaseLock)`
+— API stop → hardware shutdown → lock release — so a replacement is refused
+with `ErrAlreadyRunning` until the device is fully shut down. Checked
+paths:
+
+- **Signal path:** `main` runs the whole order itself; the lock is held
+  until `d.Shutdown` has closed the device.
+- **Tray/API quit:** `ShutdownRequested` runs `d.Shutdown` on the
+  requester's goroutine, and `done` closes only after the device is closed
+  and the tray stopped; `main` then wakes, its `d.Shutdown` is a `sync.Once`
+  no-op, and the lock is released last — still held throughout hardware
+  shutdown.
+- **Startup failure:** every `Serve` error path releases the lock before
+  returning (unchanged), so a failed start never wedges the next one; the
+  refused-second-start exit never held the lock in the first place.
+- **Custom sockets:** preserved — the lock path stays the fixed per-user
+  `LockPath()` (independent of `-socket`), and `stopAPI` removes only the
+  socket file whose inode `Serve` bound.
+
+**Test result.** Hermetic, no hardware: `cmd/strikehubd/main_test.go` adds
+`TestShutdownOrderHoldsLockUntilHardwareShutdownCompletes` — the real
+`shutdownOrder` with a fake hardware shutdown blocked on a channel: while
+it is blocked, a replacement acquisition is refused with `ErrAlreadyRunning`;
+after it completes and the lock is released, a replacement acquires cleanly;
+the order api → hardware → lock is asserted. `internal/api/lock_test.go`
+adds `TestServeStopKeepsLockUntilReleased` (stopAPI keeps the lock and
+removes the socket file; release is idempotent) and extends
+`TestServeCustomPathsShareLock`: after A's API stop, custom-path B is still
+refused until A's lock is released. All existing `Serve` call sites updated
+to the new signature. `gofmt` clean on the touched files; `git diff
+--check`, `go build ./...`, `go vet ./...`, `go test -count=1 ./...` and
+`go test -race -count=1 ./...` green.
+
+**Remaining limitation.** No physical-device claims — the ordering is
+verified against the real lock and fakes, not against a live shutdown with
+the mouse attached. The live daemon was not restarted for this change.
+
+---
+
 ## Physical pass log (2026-12-15, user-assisted)
 
 Results observed on the live device (wireless `046d:40bd` over receiver

@@ -27,11 +27,11 @@ func serveTest(t *testing.T) (string, func()) {
 	t.Helper()
 	useTempRuntime(t) // lock + default paths stay inside the test's temp dir
 	sock := filepath.Join(t.TempDir(), "strikehub-test.sock")
-	_, shutdown, err := Serve(sock, testHandler)
+	_, stopAPI, releaseLock, err := Serve(sock, testHandler)
 	if err != nil {
 		t.Fatalf("Serve: %v", err)
 	}
-	return sock, shutdown
+	return sock, func() { stopAPI(); releaseLock() }
 }
 
 func TestServeClientRoundTrip(t *testing.T) {
@@ -72,7 +72,7 @@ func TestSingleInstance(t *testing.T) {
 	sock, shutdown := serveTest(t)
 	defer shutdown()
 
-	_, _, err := Serve(sock, testHandler)
+	_, _, _, err := Serve(sock, testHandler)
 	if !errors.Is(err, ErrAlreadyRunning) {
 		t.Errorf("second Serve on a live socket: want ErrAlreadyRunning, got %v", err)
 	}
@@ -97,11 +97,11 @@ func TestStaleSocketReplaced(t *testing.T) {
 		if ProbeAlive(sock) {
 			t.Fatal("ProbeAlive must not report a plain file as alive")
 		}
-		_, shutdown, err := Serve(sock, testHandler)
+		_, stopAPI, releaseLock, err := Serve(sock, testHandler)
 		if err != nil {
 			t.Fatalf("Serve over a stale socket file: %v", err)
 		}
-		defer shutdown()
+		defer func() { stopAPI(); releaseLock() }()
 		if err := NewClient(sock).Call("Ping", nil, nil); err != nil {
 			t.Fatalf("server behind stale socket: %v", err)
 		}
@@ -115,11 +115,11 @@ func TestStaleSocketReplaced(t *testing.T) {
 			t.Fatal(err)
 		}
 		ln.Close() // leaves the socket file behind if the platform keeps it
-		_, shutdown, err := Serve(sock, testHandler)
+		_, stopAPI, releaseLock, err := Serve(sock, testHandler)
 		if err != nil {
 			t.Fatalf("Serve over a closed listener's socket: %v", err)
 		}
-		defer shutdown()
+		defer func() { stopAPI(); releaseLock() }()
 	})
 }
 
