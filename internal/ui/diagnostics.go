@@ -85,7 +85,7 @@ func (a *App) buildDiagnostics() fyne.CanvasObject {
 	a.pollCancel.Disable()
 
 	note := wrapText(widget.NewLabel(
-		"Counts the motion reports the kernel actually delivers to the OS (evdev): a report counts only when it carries a non-zero X or Y delta, so button presses, wheel ticks, and idle frames never inflate the number. Queue overruns (SYN_DROPPED) are reported, never counted as motion. This is the rate the host receives — not a USB bus capture — and it is independent of the configured rate on the Dashboard. The test is read-only: it never grabs the input device, changes a setting, or talks to the mouse over HID++; HID++ replies and battery notifications are never counted."))
+		"Counts the motion reports the kernel actually delivers to the OS (evdev): a report counts only when it carries a non-zero X or Y delta, so button presses, wheel ticks, and idle frames never inflate the number. Queue overruns (SYN_DROPPED) are reported, never counted as motion, and make the result unreliable — move the mouse briskly and continuously so the measurement stays clean. This is the rate the host receives — not a USB bus capture — and it is independent of the configured rate on the Dashboard. The test is read-only: it never grabs the input device, changes a setting, or talks to the mouse over HID++; HID++ replies and battery notifications are never counted."))
 	note.TextStyle = fyne.TextStyle{Italic: true}
 
 	card := panel("Polling rate", "what the host actually receives", container.NewVBox(
@@ -110,34 +110,65 @@ func (a *App) buildDiagnostics() fyne.CanvasObject {
 // convention, which reserves dialogs for settings mistakes.
 // ---------------------------------------------------------------------------
 
+// startPollTest begins a test. The StartPollTest RPC runs off the UI thread
+// (the client timeout is 30 s — the GL thread must never block on it). While
+// it is in flight pollStarting refuses a second click, and the generation
+// guard discards the response should a newer start ever supersede this one.
 func (a *App) startPollTest() {
-	if a.pollActive.Load() {
+	if a.pollActive.Load() || a.pollStarting.Load() {
 		return
 	}
+	a.pollStarting.Store(true)
+	gen := a.pollGen.Add(1)
 	a.pollStart.Disable() // in flight: a second click must not double-start
 	var st pollTestView
 	go func() {
 		err := a.client.Call("StartPollTest", nil, &st)
 		fyne.Do(func() {
+			if a.pollGen.Load() != gen {
+				return
+			}
 			if err != nil {
 				a.pollStart.Enable()
 				a.pollState.SetText("✖ " + err.Error())
-				return
+			} else {
+				a.applyPollStatus(&st)
+				if pollActiveState(st.State) {
+					// One watcher per test: it polls until the state
+					// turns terminal (or the daemon goes away) and never
+					// outlives its generation.
+					go a.pollTest(gen)
+				}
 			}
-			a.applyPollStatus(&st)
+			// Cleared last: readers of pollStarting (the start guard, the
+			// cancel guard) then only ever see it false once this response
+			// has been fully handled.
+			a.pollStarting.Store(false)
 		})
 	}()
 }
 
+// cancelPollTest stops the in-flight test. It is called from the Cancel
+// button, from tab exit, from hide-to-tray, and from the window-close path.
+// A cancel that lands while the StartPollTest RPC is still in flight is
+// honoured by the daemon against the reserved generation, so the test is
+// handed back unstarted.
 func (a *App) cancelPollTest() {
-	if !a.pollActive.Load() {
+	if !a.pollActive.Load() && !a.pollStarting.Load() {
 		return
 	}
-	a.pollCancel.Disable()
+	// The generation is captured, not bumped: the daemon flips the state to
+	// cancelled, the watcher notices the terminal state and retires, and
+	// this cancel's own response must still be allowed to repaint the UI.
+	gen := a.pollGen.Load()
+	a.pollCancel.Disable() // in flight: a second click must not double-cancel
 	var st pollTestView
 	go func() {
 		err := a.client.Call("CancelPollTest", nil, &st)
 		fyne.Do(func() {
+			if a.pollGen.Load() != gen {
+				return
+			}
 			if err != nil {
 				// The test may have finished on its own while the cancel
 				// was in flight: resync from the daemon instead of guessing.
@@ -150,12 +181,17 @@ func (a *App) cancelPollTest() {
 }
 
 // refreshPollStatus pulls the current test status — used to resync after a
-// failed cancel and whenever the daemon state needs re-checking.
+// failed cancel and whenever the daemon state needs re-checking. The
+// generation guard discards a response a newer start has superseded.
 func (a *App) refreshPollStatus() {
+	gen := a.pollGen.Load()
 	var st pollTestView
 	go func() {
 		err := a.client.Call("PollTestStatus", nil, &st)
 		fyne.Do(func() {
+			if a.pollGen.Load() != gen {
+				return
+			}
 			if err != nil {
 				a.pollDaemonLost(err)
 				return
@@ -174,47 +210,51 @@ func (a *App) pollDaemonLost(err error) {
 	a.pollState.SetText("✖ Lost contact with the daemon: " + err.Error())
 }
 
-// ensurePollLoop starts the status poller at the first test. One goroutine
-// lives for the whole window; it polls only while a test is active, so an
-// idle Diagnostics tab costs nothing beyond a no-op ticker wake-up. The
-// once-guard plus the atomic active flag avoid the per-test goroutine
-// lifecycle (and its cancel-window races) entirely.
-func (a *App) ensurePollLoop() {
-	a.pollOnce.Do(func() {
-		go func() {
-			t := time.NewTicker(pollStatusPeriod)
-			defer t.Stop()
-			for {
-				select {
-				case <-a.done:
-					return
-				case <-t.C:
-					if !a.pollActive.Load() {
-						continue
-					}
-					var st pollTestView
-					err := a.client.Call("PollTestStatus", nil, &st)
-					fyne.Do(func() {
-						if err != nil {
-							a.pollDaemonLost(err)
-							return
-						}
-						a.applyPollStatus(&st)
-					})
-				}
+// pollTest is the per-test status watcher: it polls the daemon every
+// pollStatusPeriod and repaints until the test reaches a terminal state,
+// its generation is superseded by a newer start, or the daemon stops
+// answering. Spawning one watcher per test — instead of one persistent
+// loop — means an idle Diagnostics tab costs nothing and a stale loop can
+// never outlive its test.
+func (a *App) pollTest(gen uint64) {
+	t := time.NewTicker(pollStatusPeriod)
+	defer t.Stop()
+	for {
+		select {
+		case <-a.done:
+			return
+		case <-t.C:
+			// A newer start supersedes this watcher; so does a test that
+			// already turned terminal (e.g. via a cancel response).
+			if a.pollGen.Load() != gen || !a.pollActive.Load() {
+				return
 			}
-		}()
-	})
+			var st pollTestView
+			err := a.client.Call("PollTestStatus", nil, &st)
+			fyne.Do(func() {
+				if a.pollGen.Load() != gen {
+					return
+				}
+				if err != nil {
+					a.pollDaemonLost(err)
+					return
+				}
+				a.applyPollStatus(&st)
+			})
+			// fyne.Do does not wait: the exit decision reads the RPC
+			// result (already filled), not the UI state. A terminal state
+			// or a lost daemon retires the watcher.
+			if err != nil || !pollActiveState(st.State) {
+				return
+			}
+		}
+	}
 }
 
 // applyPollStatus renders one snapshot: state line, numbers, graph, and
 // button availability. Runs on the UI thread (fyne.Do).
 func (a *App) applyPollStatus(st *pollTestView) {
 	active := pollActiveState(st.State)
-	a.pollActive.Store(active)
-	if active {
-		a.ensurePollLoop()
-	}
 
 	switch st.State {
 	case pollStateWaiting:
@@ -242,9 +282,9 @@ func (a *App) applyPollStatus(st *pollTestView) {
 	case st.State == pollStateRunning:
 		a.pollStats.SetText(fmt.Sprintf("Live rate: %.0f Hz · %d frames counted", st.RateHz, st.Samples))
 	case st.State == pollStateDone && st.Reliable:
-		// Labeled "Measured report rate" so it is never confused with the
-		// configured rate on the Dashboard.
-		a.pollStats.SetText(fmt.Sprintf("Measured report rate: %.0f Hz · median report interval %.3f ms · %d samples",
+		// Labeled "Measured motion report rate" so it is never confused
+		// with the configured rate on the Dashboard.
+		a.pollStats.SetText(fmt.Sprintf("Measured motion report rate: %.0f Hz · median report interval %.3f ms · %d samples",
 			st.TypicalHz, st.MedianMs, st.Samples))
 	case st.State == pollStateDone:
 		a.pollStats.SetText(fmt.Sprintf("%d samples · %d gaps · %d drops", st.Samples, st.Gaps, st.Drops))
@@ -272,6 +312,15 @@ func (a *App) applyPollStatus(st *pollTestView) {
 			a.pollStart.SetText("Start test")
 		}
 	}
+
+	// The active flag flips only once the render is complete, so every
+	// reader — the start/cancel guards, the watcher's tick, the window-close
+	// path — sees a state the UI already reflects. On the UI thread this is
+	// indistinguishable from storing up front; the ordering also gives the
+	// lifecycle tests a synchronization point against the fyne.Do closures
+	// they drive (under the test driver those run inline on the RPC
+	// goroutine, so wall-clock waits prove nothing under -race).
+	a.pollActive.Store(active)
 }
 
 // ---------------------------------------------------------------------------

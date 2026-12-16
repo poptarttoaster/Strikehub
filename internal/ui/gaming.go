@@ -103,11 +103,13 @@ func (a *App) buildGaming() fyne.CanvasObject {
 
 // scheduleBhop fires a debounced SetBunnyHop with the current entry value.
 // The value is captured on the UI thread; while the text is invalid
-// (mid-typing) the schedule is skipped, so the last valid value stays
-// pending until the user fixes it — the same discipline as the DPI fields.
+// (mid-typing or cleared) any pending schedule is cancelled, so a stale
+// value never fires after the user has moved on to edit it — the write
+// only happens once the entry holds a value the daemon accepts.
 func (a *App) scheduleBhop() {
 	ms, ok := bhopValue(a.bhopEntry.Text)
 	if !ok {
+		a.bhopDeb.cancel()
 		return
 	}
 	a.bhopDeb.triggerWith(func() {
@@ -168,15 +170,19 @@ func (a *App) updateGaming(s stateSnapshot) {
 	}
 
 	// Bunny hop: the device has no getter, so only the configured value is
-	// shown. Volatile on the device — the daemon re-applies it on connect.
+	// shown; nil (never configured) shows an empty entry. Volatile on the
+	// device — the daemon re-applies it on connect.
 	if !a.recentEdit() && !a.syncingActive() {
-		txt := fmt.Sprintf("%d", s.Software.BunnyHopMs)
+		txt := ""
+		if s.Software.BunnyHopMs != nil {
+			txt = fmt.Sprintf("%d", *s.Software.BunnyHopMs)
+		}
 		if a.bhopEntry.Text != txt {
 			a.withSync(func() { a.bhopEntry.SetText(txt) })
 		}
 	}
 	if s.Mode == 2 {
-		a.bhopHint.SetText("Scroll-wheel filter: with a window set, the mouse drops the first wheel tick of each burst unless a second tick follows within the window. 0 = off; 100–1000 ms in steps of 10. The setting is volatile — StrikeHub re-applies it on every connect.")
+		a.bhopHint.SetText("Scroll-wheel filter: with a window set, the mouse drops the first wheel tick of each burst unless a second tick follows within the window. 0 = off; 100–1000 ms in steps of 10; empty leaves the setting unchanged. The setting is volatile — StrikeHub re-applies it on every connect.")
 	} else {
 		a.bhopHint.SetText("Bunny hop is a host-mode setting — switch the mode selector on the Dashboard to Software to change it.")
 	}

@@ -144,6 +144,52 @@ func TestRate8000SurvivesNormalization(t *testing.T) {
 	}
 }
 
+// TestBunnyHopClampRoundTrip pins the persistence semantics of the bunny-hop
+// pointer (pre-push review finding 6): nil stays "never configured", 0 stays
+// the explicit off, valid windows round-trip unchanged, and an unencodable
+// value reverts to "never configured" instead of writing an off the user
+// never asked for.
+func TestBunnyHopClampRoundTrip(t *testing.T) {
+	useTempDir(t)
+	cfg := DefaultConfig()
+	if cfg.Software.BunnyHopMs != nil {
+		t.Fatal("default config must carry no bunny-hop window")
+	}
+
+	intPtr := func(v int) *int { return &v }
+	cases := []struct {
+		name string
+		in   *int
+		want *int
+	}{
+		{"never configured", nil, nil},
+		{"explicit off", intPtr(0), intPtr(0)},
+		{"valid window", intPtr(500), intPtr(500)},
+		{"lowest bound", intPtr(100), intPtr(100)},
+		{"highest bound", intPtr(1000), intPtr(1000)},
+		{"unencodable ceiling", intPtr(1050), nil},
+		{"off-grid step", intPtr(105), nil},
+	}
+	for _, tc := range cases {
+		cfg.Software.BunnyHopMs = tc.in
+		if err := SaveConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+		got, err := LoadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case tc.want == nil && got.Software.BunnyHopMs != nil:
+			t.Errorf("%s: got %d, want never configured", tc.name, *got.Software.BunnyHopMs)
+		case tc.want != nil && got.Software.BunnyHopMs == nil:
+			t.Errorf("%s: got never configured, want %d", tc.name, *tc.want)
+		case tc.want != nil && *got.Software.BunnyHopMs != *tc.want:
+			t.Errorf("%s: got %d, want %d", tc.name, *got.Software.BunnyHopMs, *tc.want)
+		}
+	}
+}
+
 // TestActiveSoftwareNormalization pins the persistence semantics the daemon
 // relies on: it assigns 0-based profile indices with -1 for "none", so a
 // saved index of 0 must survive as "profile 0 active" — only stale or

@@ -51,9 +51,13 @@ type Software struct {
 	SurfaceMode *int `json:"surfaceMode,omitempty"`
 
 	// BunnyHopMs is the host bunny-hop (scroll-wheel filter) window:
-	// 0 = off, otherwise 100..1000 ms in steps of 10. The setting is volatile
-	// on the device, so apply re-issues it on every connect.
-	BunnyHopMs int `json:"bunnyHopMs"`
+	// nil means "never configured" — apply leaves the device's window
+	// alone; 0 = explicitly off; otherwise 100..1000 ms in steps of 10. The
+	// setting is volatile on the device, so apply re-issues it on every
+	// connect. The pointer keeps upgrades migration-safe — configs saved
+	// before this field existed unmarshal to nil, so a daemon update never
+	// silently writes an unwanted off.
+	BunnyHopMs *int `json:"bunnyHopMs,omitempty"`
 }
 
 // SoftwareProfile is a named, unlimited-count software-mode preset. Without
@@ -254,10 +258,14 @@ func clampSoftware(s *Software) {
 	if s.SurfaceMode != nil && (*s.SurfaceMode < 0 || *s.SurfaceMode > 2) {
 		s.SurfaceMode = nil
 	}
-	// Bunny hop: 0 (off) or 100..1000 ms in steps of 10 — the wire byte is
-	// ms/10, so anything else cannot be encoded and reverts to off.
-	if s.BunnyHopMs != 0 && (s.BunnyHopMs < 100 || s.BunnyHopMs > 1000 || s.BunnyHopMs%10 != 0) {
-		s.BunnyHopMs = 0
+	// Bunny hop: nil stays "never configured"; 0 is the explicit off; only
+	// 100..1000 ms in steps of 10 are encodable — the wire byte is ms/10, so
+	// anything else cannot be encoded and reverts to "never configured" so
+	// apply leaves the device alone instead of writing an off the user
+	// never asked for.
+	if s.BunnyHopMs != nil && *s.BunnyHopMs != 0 &&
+		(*s.BunnyHopMs < 100 || *s.BunnyHopMs > 1000 || *s.BunnyHopMs%10 != 0) {
+		s.BunnyHopMs = nil
 	}
 }
 

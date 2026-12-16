@@ -218,6 +218,22 @@ func (d *Daemon) notePending(why string) {
 	d.log("settings not confirmed (%s) — retry scheduled", why)
 }
 
+// notePendingFailure records a failed live-setter write on the normal retry
+// schedule. Single-field setters (rate, gaming surface, bunny hop) use it
+// instead of resetPending+notePending: resetting the cycle would drop an
+// unrelated setting's unconfirmed state and its attempt budget, letting a
+// persistently failing setting retry forever. The deferred flag is
+// superseded — a fresh hard failure deserves prompt retries, not the slow
+// schedule parked for a condition outside the daemon's control — and if
+// that condition still holds, the next apply re-establishes the deferral
+// through notePendingDeferred.
+func (d *Daemon) notePendingFailure(why string) {
+	d.notePending(why)
+	d.mu.Lock()
+	d.pendingDeferred = false
+	d.mu.Unlock()
+}
+
 // clearPending marks the desired settings confirmed on the device.
 func (d *Daemon) clearPending() {
 	d.mu.Lock()

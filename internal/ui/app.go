@@ -149,9 +149,10 @@ type softwareState struct {
 	// SurfaceMode is the gaming-surface setting (0 = Auto, 1 = On, 2 = Off);
 	// nil means "never configured" — applying leaves the device alone.
 	SurfaceMode *int `json:"surfaceMode,omitempty"`
-	// BunnyHopMs is the host bunny-hop window: 0 = off, otherwise
-	// 100..1000 ms in steps of 10 (volatile; re-applied on connect).
-	BunnyHopMs int `json:"bunnyHopMs"`
+	// BunnyHopMs is the host bunny-hop window: nil = never configured,
+	// 0 = off, otherwise 100..1000 ms in steps of 10 (volatile; re-applied
+	// on connect).
+	BunnyHopMs *int `json:"bunnyHopMs,omitempty"`
 }
 
 type softwareProfileView struct {
@@ -305,9 +306,17 @@ type App struct {
 	pollDetail *widget.Label
 	pollStart  *widget.Button
 	pollCancel *widget.Button
-	pollActive atomic.Bool // a test is in flight (drives the status ticker)
-	pollOnce   sync.Once   // the status-ticker goroutine starts once
-	prevTab    string      // previous tab name, for cancel-on-exit
+	// pollActive is set while the daemon reports a test in flight; it gates
+	// the start/cancel buttons and the cancel-on-tab-exit path. pollStarting
+	// covers the window while a StartPollTest RPC is in flight — a cancel
+	// arriving there is honoured by the daemon against the reserved
+	// generation. pollGen counts starts: every start supersedes the last, so
+	// a stale watcher or a late snapshot can never repaint the UI of a
+	// newer test.
+	pollActive   atomic.Bool
+	pollStarting atomic.Bool
+	pollGen      atomic.Uint64
+	prevTab      string // previous tab name, for cancel-on-exit
 
 	// settings
 	hitsEntry   *widget.Entry
@@ -394,10 +403,15 @@ func Run() error {
 	a.win.SetContent(container.NewBorder(nil, a.buildBanner(), nil, nil, a.tabs))
 	a.win.SetOnClosed(func() {
 		// Best-effort: a test started from this window must not outlive it.
-		// The daemon also cancels on its own shutdown; a failed call here is
-		// harmless (the process is going away either way).
-		if a.pollActive.Load() {
-			_ = a.client.Call("CancelPollTest", nil, nil)
+		// The cancel RPC can block for up to the client timeout, so it must
+		// never run on the UI thread. Closing the window ends the process
+		// (fyne.Run returns when the last window closes), so delivery is
+		// best-effort: the daemon cancels any orphaned test on its own
+		// shutdown and bounds it by TestDuration / IdleTimeout regardless.
+		if a.pollActive.Load() || a.pollStarting.Load() {
+			go func() {
+				_ = a.client.Call("CancelPollTest", nil, nil)
+			}()
 		}
 		close(a.done)
 	})
@@ -539,6 +553,11 @@ func (a *App) ensureXctl() {
 						uiTrace("onHidden[gl]: win.Hide() inTray->true")
 						a.win.Hide()
 						a.inTray = true
+						// Hide-to-tray cancels an in-flight or starting
+						// test for the same reason tab exit does: nobody
+						// is watching the result. The cancel RPC itself
+						// runs off this thread inside cancelPollTest.
+						a.cancelPollTest()
 					})
 				}, a.trayActive)
 				if x != nil {
@@ -595,11 +614,13 @@ func (a *App) registerGUI() {
 }
 
 func (a *App) onTabSelected(ti *container.TabItem) {
-	// Leaving the Diagnostics tab while a test runs cancels it: the daemon
-	// keeps the evdev handle open only for an active test, and a result
-	// nobody is watching is worth nothing. The cancel is best-effort — if
-	// it fails the next status pull resyncs the buttons.
-	if a.prevTab == "Diagnostics" && ti.Text != "Diagnostics" && a.pollActive.Load() {
+	// Leaving the Diagnostics tab while a test is in flight — or still
+	// starting — cancels it: the daemon keeps the evdev handle open only
+	// for an active test, and a result nobody is watching is worth
+	// nothing. cancelPollTest no-ops when nothing is running; the cancel
+	// RPC itself runs off this thread. Best-effort — if it fails the next
+	// status pull resyncs the buttons.
+	if a.prevTab == "Diagnostics" && ti.Text != "Diagnostics" {
 		a.cancelPollTest()
 	}
 	a.prevTab = ti.Text

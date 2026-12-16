@@ -84,7 +84,9 @@ func (f *blockingPollSource) isClosed() bool {
 }
 
 // pollFakeTree builds a sysfs tree with one unrelated mouse and one wireless
-// SUPERSTRIKE node, mirroring the polltest discovery tests.
+// SUPERSTRIKE node, mirroring the polltest discovery tests. Both nodes carry
+// the live-verified REL bitmap ("1943": REL_X/REL_Y set) so discovery never
+// falls back to opening a real event node.
 func pollFakeTree(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
@@ -92,16 +94,22 @@ func pollFakeTree(t *testing.T) string {
 		{"input10", "0003", "3710", "5406", "event9"},  // unrelated mouse
 		{"input25", "0003", "046d", "40bd", "event11"}, // X2 wireless
 	} {
-		dir := filepath.Join(root, n.name, "id")
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		dir := filepath.Join(root, n.name)
+		if err := os.MkdirAll(filepath.Join(dir, "id"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 		for name, val := range map[string]string{"bustype": n.bus, "vendor": n.vid, "product": n.pid} {
-			if err := os.WriteFile(filepath.Join(dir, name), []byte(val+"\n"), 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, "id", name), []byte(val+"\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := os.MkdirAll(filepath.Join(root, n.name, n.event), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Join(dir, "capabilities"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "capabilities", "rel"), []byte("1943\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, n.event), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -257,6 +265,15 @@ func TestPollTestAPIAmbiguous(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		// The live-verified REL bitmap ("1943": REL_X/REL_Y set) keeps both
+		// candidates qualified on the sysfs path, so discovery never falls
+		// back to opening a real event node.
+		if err := os.MkdirAll(filepath.Join(root, n.name, "capabilities"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, n.name, "capabilities", "rel"), []byte("1943\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.MkdirAll(filepath.Join(root, n.name, n.event), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -277,7 +294,7 @@ func TestPollTestAPIAmbiguous(t *testing.T) {
 }
 
 // TestPollTestAPIPermission: an EACCES open surfaces guidance pointing at
-// the input group, not a raw syscall error.
+// the README, not a raw syscall error and not input-group advice.
 func TestPollTestAPIPermission(t *testing.T) {
 	d := pollDaemon(t, func(string) (polltest.Source, error) {
 		return nil, &fs.PathError{Op: "open", Path: "/dev/input/event11", Err: syscall.EACCES}
@@ -289,8 +306,11 @@ func TestPollTestAPIPermission(t *testing.T) {
 		t.Fatal("StartPollTest succeeded despite the permission error")
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "permission denied") || !strings.Contains(msg, "input group") {
-		t.Errorf("err = %v, want guidance pointing at the input group", err)
+	if !strings.Contains(msg, "permission denied") || !strings.Contains(msg, "README") {
+		t.Errorf("err = %v, want the permission message pointing at the README", err)
+	}
+	if strings.Contains(msg, "input group") {
+		t.Errorf("err = %v, want no input-group advice; the README documents narrow read-only access", err)
 	}
 }
 

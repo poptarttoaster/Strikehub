@@ -386,8 +386,8 @@ func (a *App) renderSoftware(s stateSnapshot) {
 		if sw.SurfaceMode != nil {
 			summaryText += " · surface " + strings.ToLower(hidpp.SurfaceName(*sw.SurfaceMode))
 		}
-		if sw.BunnyHopMs > 0 {
-			summaryText += fmt.Sprintf(" · bhop %d ms", sw.BunnyHopMs)
+		if sw.BunnyHopMs != nil && *sw.BunnyHopMs > 0 {
+			summaryText += fmt.Sprintf(" · bhop %d ms", *sw.BunnyHopMs)
 		}
 		summary := wrapText(widget.NewLabel(summaryText))
 		summary.TextStyle = fyne.TextStyle{Italic: true}

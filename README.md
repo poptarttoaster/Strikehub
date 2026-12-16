@@ -85,10 +85,12 @@ go build -o bin/strikehub-gui ./cmd/strikehub-gui
 
 ### Mouse permissions (one-time udev rule)
 
-StrikeHub talks to the mouse over `/dev/hidraw*`. Grant your user access with
-a udev rule numbered **below 73** — systemd's `73-seat-late.rules` is what
-turns the `uaccess` tag into a per-user ACL, and udev applies rules in lexical
-order, so a `99-` rule sets the tag too late:
+StrikeHub talks to the mouse over `/dev/hidraw*` for HID++ control, and the
+polling-rate diagnostic reads the mouse's evdev node (`/dev/input/event*`)
+read-only. Grant your user access to both with a udev rule numbered **below
+73** — systemd's `73-seat-late.rules` is what turns the `uaccess` tag into a
+per-user ACL, and udev applies rules in lexical order, so a `99-` rule sets
+the tag too late:
 
 ```sh
 sudo tee /etc/udev/rules.d/70-logitech-superstrike.rules >/dev/null <<'EOF'
@@ -99,6 +101,13 @@ KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{modalias}=="hid:b0003g0102v0000046
 # Wired Superstrike (direct USB): the 046d:c0a8 identity captured from the
 # kernel USB log when the mouse was plugged in by cable.
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c0a8", MODE="0660", TAG+="uaccess"
+# Polling-rate diagnostic: the mouse's evdev event nodes, read-only. An
+# event node carries no identity of its own, so these match the input
+# device that owns it (ATTRS walks up the sysfs chain) by the same two
+# USB identities as the hidraw lines: 046d:40bd wireless, 046d:c0a8 wired.
+# Wireless verified against live sysfs with udevadm info -a.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="046d", ATTRS{id/product}=="40bd", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="046d", ATTRS{id/product}=="c0a8", MODE="0660", TAG+="uaccess"
 EOF
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
@@ -113,6 +122,16 @@ identity captured from the kernel log. StrikeHub opens only the mouse's
 hidraw nodes — never the receiver's or raw USB devices — so no broader access
 is needed; the daemon skips hidraw nodes it cannot open and reports a
 permission problem only when no accessible node answers at all.
+
+The evdev lines serve the polling-rate diagnostic, which counts the motion
+reports the kernel delivers to the OS; everything else StrikeHub does runs
+over hidraw alone, so they are optional if you never run that test. An event
+node carries no device identity of its own, so those lines match the input
+device that owns the node by its USB identity — `id/vendor` and `id/product`,
+the same fields the diagnostic's discovery reads; the `ATTRS` prefix walks up
+the sysfs chain to that device, and the receiver's own nodes never match. The
+diagnostic opens the node read-only and never grabs it (no EVIOCGRAB), so
+measuring never disturbs the desktop or changes a mouse setting.
 
 Then replug the dongle (or reboot).
 

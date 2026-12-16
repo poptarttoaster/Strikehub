@@ -58,7 +58,8 @@ func TestApplySurfaceAndBhopWireBytes(t *testing.T) {
 	gamingConfig(d, func(sw *store.Software) {
 		mode := hidpp.SurfaceOn
 		sw.SurfaceMode = &mode
-		sw.BunnyHopMs = 500
+		v := 500
+		sw.BunnyHopMs = &v
 	})
 	seedFakeAwayFromDefault(fm)
 
@@ -116,15 +117,18 @@ func TestApplySurfaceAndBhopWireBytes(t *testing.T) {
 
 // TestApplySurfaceNilLeavesModeAlone: a config saved before the surface
 // field existed (nil = never configured) must not touch the device's
-// current mode — no write, no cached value. Bunny hop is volatile, so even
-// 0 (off) is re-issued on every apply to keep wire and config in agreement.
+// current mode — no write, no cached value. Bunny hop is volatile, so an
+// explicit off (0) is still re-issued on every apply to keep wire and
+// config in agreement; nil (never configured) is pinned separately by
+// TestApplyBhopNilLeavesWindowAlone.
 func TestApplySurfaceNilLeavesModeAlone(t *testing.T) {
 	d, fm, done := newApplyFakeDaemon(t)
 	defer done()
 
 	gamingConfig(d, func(sw *store.Software) {
 		sw.SurfaceMode = nil
-		sw.BunnyHopMs = 0
+		v := 0
+		sw.BunnyHopMs = &v
 	})
 	fm.mu.Lock()
 	fm.hwDPI = 400
@@ -162,6 +166,34 @@ func TestApplySurfaceNilLeavesModeAlone(t *testing.T) {
 	}
 }
 
+// TestApplyBhopNilLeavesWindowAlone pins the pointer semantics of the
+// bunny-hop window: a config that never set it (nil) must not write the
+// device — only an explicit value (including 0 = off) is re-issued on
+// apply, so an upgrade never silently turns the filter off on a device
+// that has one.
+func TestApplyBhopNilLeavesWindowAlone(t *testing.T) {
+	d, fm, done := newApplyFakeDaemon(t)
+	defer done()
+
+	gamingConfig(d, func(sw *store.Software) {
+		sw.SurfaceMode = nil
+		sw.BunnyHopMs = nil
+	})
+	seedFakeAwayFromDefault(fm)
+
+	warn, err := d.applyPolicyTracked()
+	if err != nil || warn != "" {
+		t.Fatalf("nil-bhop apply must be clean: warn=%q err=%v", warn, err)
+	}
+
+	fm.mu.Lock()
+	bhop := append([]byte(nil), fm.bhopBytes...)
+	fm.mu.Unlock()
+	if len(bhop) != 0 {
+		t.Errorf("nil BunnyHopMs must not write, got wire bytes %v", bhop)
+	}
+}
+
 // TestApplySurfaceUnsupportedSilent: a device without ModeStatus applies
 // cleanly — the absent feature produces no warning (which would feed the
 // retry engine) and is not cached as available, while bunny hop still
@@ -178,7 +210,8 @@ func TestApplySurfaceUnsupportedSilent(t *testing.T) {
 	gamingConfig(d, func(sw *store.Software) {
 		mode := hidpp.SurfaceOn
 		sw.SurfaceMode = &mode
-		sw.BunnyHopMs = 200
+		v := 200
+		sw.BunnyHopMs = &v
 	})
 
 	warn, err := d.applyPolicyTracked()
@@ -418,8 +451,10 @@ func TestSetBunnyHopPersistsAndWrites(t *testing.T) {
 		saved := d.cfg.Software.BunnyHopMs
 		pending := d.pending
 		d.mu.Unlock()
-		if saved != tc.ms {
-			t.Errorf("stored = %d, want %d", saved, tc.ms)
+		if saved == nil {
+			t.Errorf("stored = nil, want %d", tc.ms)
+		} else if *saved != tc.ms {
+			t.Errorf("stored = %d, want %d", *saved, tc.ms)
 		}
 		if pending {
 			t.Errorf("confirmed bhop write left pending (ms=%d)", tc.ms)
@@ -454,8 +489,8 @@ func TestSetBunnyHopRejectsInvalid(t *testing.T) {
 	d.mu.Lock()
 	saved := d.cfg.Software.BunnyHopMs
 	d.mu.Unlock()
-	if saved != 0 {
-		t.Errorf("rejected values must not be stored: %d", saved)
+	if saved != nil {
+		t.Errorf("rejected values must not be stored: %d", *saved)
 	}
 	fm.mu.Lock()
 	writes := len(fm.bhopBytes)
@@ -484,8 +519,10 @@ func TestSetBunnyHopOfflineStores(t *testing.T) {
 	d.mu.Lock()
 	saved := d.cfg.Software.BunnyHopMs
 	d.mu.Unlock()
-	if saved != 300 {
-		t.Errorf("stored = %d, want 300", saved)
+	if saved == nil {
+		t.Errorf("stored = nil, want 300")
+	} else if *saved != 300 {
+		t.Errorf("stored = %d, want 300", *saved)
 	}
 	fm.mu.Lock()
 	writes := len(fm.bhopBytes)
@@ -517,8 +554,10 @@ func TestSetBunnyHopUnsupportedNoPending(t *testing.T) {
 	if pending {
 		t.Error("ErrUnsupported must not churn pending")
 	}
-	if saved != 400 {
-		t.Errorf("the desired window stays stored: %d", saved)
+	if saved == nil {
+		t.Error("the desired window is not stored")
+	} else if *saved != 400 {
+		t.Errorf("the desired window stays stored: %d", *saved)
 	}
 }
 

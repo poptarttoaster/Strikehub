@@ -8,7 +8,10 @@
 // frame, never the individual X or Y event (a frame carrying both axes is one
 // report, not two). Frames without motion (buttons, wheels, zero deltas) are
 // not counted. A frame interrupted by EV_SYN/SYN_DROPPED — the kernel's queue
-// overrun marker — is discarded and counted as a drop, never as motion.
+// overrun marker — is discarded and counted as a drop, never as motion; the
+// frame that straddles the marker is discarded too (the kernel dropped every
+// unconsumed event, so its composition is unknown), and any drop makes the
+// whole measurement unreliable.
 package polltest
 
 import (
@@ -67,6 +70,8 @@ type collector struct {
 
 	partial bool // the frame in progress carries non-zero REL_X/REL_Y
 
+	suppressed bool // a queue overrun just happened: the next SYN_REPORT resyncs and counts nothing
+
 	gaps  int // motion pauses
 	drops int // SYN_DROPPED events
 }
@@ -89,16 +94,28 @@ func (c *collector) add(ev Event) {
 	case evSyn:
 		switch ev.Code {
 		case synReport:
-			if c.partial {
+			if c.suppressed {
+				// The frame straddling a queue overrun has unknown
+				// composition — the kernel dropped every unconsumed event
+				// and the marker landed mid-frame. This SYN_REPORT is the
+				// resync point: clear the marker and the partial frame,
+				// count nothing.
+				c.suppressed = false
+				c.partial = false
+			} else if c.partial {
 				c.partial = false
 				c.recordFrame(ev.Ts)
 			}
 			// A frame without motion carries no report-rate information.
 		case synDropped:
-			// Queue overrun: the partial frame is incomplete and its
-			// events may have been dropped — discard it, count the drop.
+			// Queue overrun: the kernel flushed every unconsumed event,
+			// including whatever part of the frame in progress had been
+			// delivered. Discard the partial frame, count the drop, and
+			// suppress the frame that straddles the marker until the next
+			// SYN_REPORT resyncs.
 			c.drops++
 			c.partial = false
+			c.suppressed = true
 		}
 	}
 }
@@ -213,7 +230,10 @@ func (c *collector) stats() Stats {
 		maxRun = time.Duration(span)
 	}
 
-	s.Reliable = len(usable) >= minUsableSamples && maxRun >= minSustained
+	// A queue overrun means the kernel dropped motion reports: the sample
+	// timeline is incomplete, so no rate from it is trustworthy no matter how
+	// much motion surrounded the drop.
+	s.Reliable = len(usable) >= minUsableSamples && maxRun >= minSustained && c.drops == 0
 	if !s.Reliable {
 		return s
 	}

@@ -177,3 +177,85 @@ func TestStrictDecode(t *testing.T) {
 		t.Error("malformed params must be rejected")
 	}
 }
+
+// TestSingleFieldSetterKeepsUnrelatedPending pins pre-push review finding
+// 3: the single-field live setters (rate, gaming surface, bunny hop) must
+// not start a fresh retry cycle. An unconfirmed setting from an earlier
+// write keeps its reason and attempt budget across a successful setter
+// call — the old resetPending() wiped both, silently dropping the other
+// setting's scheduled retries.
+func TestSingleFieldSetterKeepsUnrelatedPending(t *testing.T) {
+	d, fm, done := newApplyFakeDaemon(t)
+	defer done()
+
+	// An earlier DPI change is unconfirmed and mid-retry-cycle.
+	d.mu.Lock()
+	d.pending = true
+	d.pendingWhy = "DPI read-back 800, wanted 1600"
+	d.pendingAttempts = 2
+	d.pendingNext = time.Now().Add(time.Hour) // nothing fires during the test
+	d.mu.Unlock()
+
+	if err := d.setRate(1000); err != nil {
+		t.Fatalf("setRate(1000): %v", err)
+	}
+	if got := diskRate(t); got != 1000 {
+		t.Errorf("setRate did not persist: disk = %d, want 1000", got)
+	}
+	fm.mu.Lock()
+	hz := fm.rateHz
+	fm.mu.Unlock()
+	if hz != 1000 {
+		t.Errorf("rate write never reached the device: hardware reports %d Hz", hz)
+	}
+
+	d.mu.Lock()
+	pending, why, attempts := d.pending, d.pendingWhy, d.pendingAttempts
+	d.mu.Unlock()
+	if !pending || why != "DPI read-back 800, wanted 1600" || attempts != 2 {
+		t.Errorf("successful setRate restarted the retry cycle: pending=%v why=%q attempts=%d",
+			pending, why, attempts)
+	}
+}
+
+// TestSingleFieldSetterFailureKeepsBudgetAndClearsDeferred pins the other
+// half of pre-push review finding 3: a failed setter write re-arms pending
+// on the normal retry schedule — superseding any deferred state, so the
+// slow schedule is not kept for a hard failure — without resetting the
+// attempt budget that bounds the cycle.
+func TestSingleFieldSetterFailureKeepsBudgetAndClearsDeferred(t *testing.T) {
+	d, _, done := newApplyFakeDaemon(t)
+	defer done()
+
+	// A deferred rate check (the wired ceiling) parks the slow schedule;
+	// an attempt budget is already burned from earlier retries.
+	d.mu.Lock()
+	d.pending = true
+	d.pendingWhy = "report rate 8000 Hz deferred"
+	d.pendingAttempts = 2
+	d.pendingDeferred = true
+	d.pendingNext = time.Now().Add(deferredRetry)
+	d.mu.Unlock()
+
+	// The fake exposes only the classic rate feature, where 8000 Hz does
+	// not exist: the write fails and the setter records the failure.
+	if err := d.setRate(8000); err == nil {
+		t.Fatal("setRate(8000) against a classic-only fake must fail")
+	}
+
+	d.mu.Lock()
+	pending, why, attempts, deferred := d.pending, d.pendingWhy, d.pendingAttempts, d.pendingDeferred
+	d.mu.Unlock()
+	if !pending {
+		t.Error("failed setter left pending clear")
+	}
+	if !strings.Contains(why, "8000") {
+		t.Errorf("pending reason %q does not name the failed setter's value", why)
+	}
+	if attempts != 2 {
+		t.Errorf("failed setter reset the attempt budget: attempts = %d, want 2", attempts)
+	}
+	if deferred {
+		t.Error("failed setter kept the deferred flag: a hard failure must ride the normal schedule")
+	}
+}

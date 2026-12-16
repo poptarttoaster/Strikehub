@@ -669,14 +669,18 @@ func (d *Daemon) applySoftware(dev *hidpp.Device, sw store.Software) error {
 		}
 	}
 	// Bunny hop is volatile on the device (fn0 has no getter), so the
-	// desired value is re-issued on every apply: 0 = off keeps the wire and
-	// the config in agreement even after a power cycle or a G HUB write.
-	// The setter's acknowledgement is the only confirmation the protocol
-	// offers — the encoding itself was verified behaviorally on the live
-	// device (docs: internal/hidpp/surface.go header).
-	if err := dev.SetHostBunnyHopMs(sw.BunnyHopMs); err != nil {
-		if !errors.Is(err, hidpp.ErrUnsupported) {
-			warns = append(warns, fmt.Sprintf("bunny hop %d ms: %v", sw.BunnyHopMs, err))
+	// configured value is re-issued on every apply: 0 = off keeps the wire
+	// and the config in agreement even after a power cycle or a G HUB
+	// write. nil = never configured — leave the device's window alone
+	// instead of writing an off the user never asked for. The setter's
+	// acknowledgement is the only confirmation the protocol offers — the
+	// encoding itself was verified behaviorally on the live device (docs:
+	// internal/hidpp/surface.go header).
+	if sw.BunnyHopMs != nil {
+		if err := dev.SetHostBunnyHopMs(*sw.BunnyHopMs); err != nil {
+			if !errors.Is(err, hidpp.ErrUnsupported) {
+				warns = append(warns, fmt.Sprintf("bunny hop %d ms: %v", *sw.BunnyHopMs, err))
+			}
 		}
 	}
 	if rateDeferred {
@@ -1150,7 +1154,6 @@ func (d *Daemon) setRate(hz int) error {
 		return err
 	}
 
-	d.resetPending()
 	err = d.withDevice(func(dev *hidpp.Device) error {
 		if err := dev.SetReportRate(hz); err != nil {
 			return err
@@ -1158,7 +1161,7 @@ func (d *Daemon) setRate(hz int) error {
 		// As with DPI: the acknowledgement is not confirmation — a failed
 		// read leaves the change unconfirmed (review M2).
 		if why := d.verifyRateAfterSet(hz, dev); why != "" {
-			d.notePending(why)
+			d.notePendingFailure(why)
 		}
 		return nil
 	})
@@ -1166,7 +1169,7 @@ func (d *Daemon) setRate(hz int) error {
 		return nil // stored; the live setter runs on connect
 	}
 	if err != nil {
-		d.notePending(fmt.Sprintf("report rate %d Hz: %v", hz, err))
+		d.notePendingFailure(fmt.Sprintf("report rate %d Hz: %v", hz, err))
 		return err
 	}
 	d.trayUpdate()
@@ -1204,7 +1207,6 @@ func (d *Daemon) setGamingSurface(mode int) error {
 		return err
 	}
 
-	d.resetPending()
 	err = d.withDevice(func(dev *hidpp.Device) error {
 		if err := dev.SetGamingSurface(mode); err != nil {
 			return err
@@ -1221,7 +1223,7 @@ func (d *Daemon) setGamingSurface(mode int) error {
 	}
 	if err != nil {
 		if !errors.Is(err, hidpp.ErrUnsupported) {
-			d.notePending(fmt.Sprintf("gaming surface %s: %v", hidpp.SurfaceName(mode), err))
+			d.notePendingFailure(fmt.Sprintf("gaming surface %s: %v", hidpp.SurfaceName(mode), err))
 		}
 		return err
 	}
@@ -1247,14 +1249,16 @@ func (d *Daemon) setBunnyHopMs(ms int) error {
 		d.mu.Unlock()
 		return errors.New("bunny hop setting requires software mode; it is a host-mode feature")
 	}
-	d.cfg.Software.BunnyHopMs = ms
+	// Store a pointer so "never configured" (nil) stays distinct from an
+	// explicit off (0) in the persisted config.
+	bhop := ms
+	d.cfg.Software.BunnyHopMs = &bhop
 	err := store.SaveConfig(d.cfg)
 	d.mu.Unlock()
 	if err != nil {
 		return err
 	}
 
-	d.resetPending()
 	err = d.withDevice(func(dev *hidpp.Device) error {
 		return dev.SetHostBunnyHopMs(ms)
 	})
@@ -1263,7 +1267,7 @@ func (d *Daemon) setBunnyHopMs(ms int) error {
 	}
 	if err != nil {
 		if !errors.Is(err, hidpp.ErrUnsupported) {
-			d.notePending(fmt.Sprintf("bunny hop %d ms: %v", ms, err))
+			d.notePendingFailure(fmt.Sprintf("bunny hop %d ms: %v", ms, err))
 		}
 		return err
 	}

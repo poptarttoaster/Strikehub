@@ -379,8 +379,8 @@ func TestRunnerPermissionError(t *testing.T) {
 		WithSysfsRoot(fakeTree(t)),
 		WithOpenFn(func(string) (Source, error) {
 			opened = true
-			// Exactly what os.OpenFile returns when the input group is
-			// missing: a PathError wrapping EACCES.
+			// Exactly what os.OpenFile returns when the node is not
+			// readable by this user: a PathError wrapping EACCES.
 			return nil, &fs.PathError{Op: "open", Path: "/dev/input/event11", Err: syscall.EACCES}
 		}),
 		WithNow(clock.now),
@@ -393,8 +393,11 @@ func TestRunnerPermissionError(t *testing.T) {
 		t.Error("open was never attempted")
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "permission denied") || !strings.Contains(msg, "input group") {
-		t.Errorf("err = %v, want guidance pointing at the input group", err)
+	if !strings.Contains(msg, "permission denied") || !strings.Contains(msg, "README") {
+		t.Errorf("err = %v, want the permission message pointing at the README", err)
+	}
+	if strings.Contains(msg, "input group") {
+		t.Errorf("err = %v, want no input-group advice; the README documents narrow read-only access", err)
 	}
 	if st := r.Status(); st.State != StateIdle {
 		t.Errorf("state = %q after a failed start, want %q", st.State, StateIdle)
@@ -501,5 +504,153 @@ func TestRunnerRestartAfterCancel(t *testing.T) {
 	waitFor(t, 5*time.Second, func() bool { return r.Status().State == StateRunning })
 	if st := r.Status(); st.State != StateRunning {
 		t.Errorf("state = %q, want %q (stale loop must not overwrite)", st.State, StateRunning)
+	}
+}
+
+// gatedRunner builds a runner whose device opens park on gate until the test
+// releases them, signalling the first open through opened. getSrc supplies
+// the source each open returns, so a test can swap in a fresh stream for a
+// restart. It exists so the Start/Cancel/Shutdown races can be driven from
+// the test goroutine while a Start is still opening the device.
+func gatedRunner(t *testing.T, clock *fakeClock, getSrc func() Source) (*Runner, chan struct{}, chan struct{}) {
+	t.Helper()
+	gate := make(chan struct{})
+	opened := make(chan struct{})
+	var once sync.Once
+	r := NewRunner(
+		WithSysfsRoot(fakeTree(t)),
+		WithOpenFn(func(string) (Source, error) {
+			once.Do(func() { close(opened) })
+			<-gate
+			return getSrc(), nil
+		}),
+		WithNow(clock.now),
+	)
+	return r, gate, opened
+}
+
+// waitOpenBegun fails the test if the gated open has not begun in time.
+func waitOpenBegun(t *testing.T, opened chan struct{}) {
+	t.Helper()
+	select {
+	case <-opened:
+	case <-time.After(10 * time.Second):
+		t.Fatal("open never began")
+	}
+}
+
+// TestRunnerStartRejectedWhileOpening is the regression test for the review
+// finding: a Start that is still opening the device must block a second Start
+// instead of letting two tests race for the reservation. The second Start
+// fails fast; the first completes normally once its open is released, and the
+// reservation is gone by the time it publishes.
+func TestRunnerStartRejectedWhileOpening(t *testing.T) {
+	clock := newFakeClock()
+	src := &fakeSource{clock: clock}
+	r, gate, opened := gatedRunner(t, clock, func() Source { return src })
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- r.Start() }()
+	waitOpenBegun(t, opened)
+
+	// The reservation stands: a second Start fails fast with a clear error.
+	if err := r.Start(); err == nil || !strings.Contains(err.Error(), "already starting") {
+		t.Errorf("second Start = %v, want an already-starting error", err)
+	}
+
+	close(gate)
+	if err := <-errCh; err != nil {
+		t.Fatalf("first Start: %v", err)
+	}
+	if st := r.Status(); st.State != StateWaiting {
+		t.Errorf("state = %q, want %q", st.State, StateWaiting)
+	}
+
+	// The reservation is released once the test publishes: Cancel works.
+	if err := r.Cancel(); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	clock.advance(slicePeriod + 50*time.Millisecond)
+	waitFor(t, 5*time.Second, func() bool { return src.isClosed() })
+}
+
+// TestRunnerCancelDuringStart covers the cancel-during-open race: a Cancel
+// that arrives while Start is still opening the device is recorded against
+// the reserved generation, and Start honors it before publishing — the
+// handle is closed, nothing is published, and the runner is immediately
+// reusable.
+func TestRunnerCancelDuringStart(t *testing.T) {
+	clock := newFakeClock()
+	src1 := &fakeSource{clock: clock}
+	src2 := &fakeSource{clock: clock}
+	cur := Source(src1) // the restart below swaps in src2
+	r, gate, opened := gatedRunner(t, clock, func() Source { return cur })
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- r.Start() }()
+	waitOpenBegun(t, opened)
+
+	// Cancel mid-open: no error, the request is recorded for Start.
+	if err := r.Cancel(); err != nil {
+		t.Fatalf("Cancel during start: %v", err)
+	}
+	close(gate)
+
+	err := <-errCh
+	if err == nil || !strings.Contains(err.Error(), "cancelled before it started") {
+		t.Errorf("Start = %v, want the cancelled-before-started error", err)
+	}
+	if !src1.isClosed() {
+		t.Error("handle left open after a start cancelled mid-open")
+	}
+	if st := r.Status(); st.State != StateIdle {
+		t.Errorf("state = %q, want %q (nothing was published)", st.State, StateIdle)
+	}
+
+	// Both the reservation and the claimed cancel are cleared: a fresh test
+	// starts immediately on a new stream.
+	cur = src2
+	if err := r.Start(); err != nil {
+		t.Fatalf("restart after mid-open cancel: %v", err)
+	}
+	if st := r.Status(); st.State != StateWaiting {
+		t.Errorf("state = %q, want %q", st.State, StateWaiting)
+	}
+	if err := r.Cancel(); err != nil {
+		t.Fatalf("Cancel: %v", err)
+	}
+	clock.advance(slicePeriod + 50*time.Millisecond)
+	waitFor(t, 5*time.Second, func() bool { return src2.isClosed() })
+}
+
+// TestRunnerShutdownDuringOpen covers shutdown landing while Start is still
+// opening the device: Start must not publish behind the shutdown, must close
+// the handle it opened, and the runner stays terminal.
+func TestRunnerShutdownDuringOpen(t *testing.T) {
+	clock := newFakeClock()
+	src := &fakeSource{clock: clock}
+	r, gate, opened := gatedRunner(t, clock, func() Source { return src })
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- r.Start() }()
+	waitOpenBegun(t, opened)
+
+	r.Shutdown()
+	close(gate)
+
+	err := <-errCh
+	if err == nil || !strings.Contains(err.Error(), "shutting down") {
+		t.Errorf("Start = %v, want the shutting-down error", err)
+	}
+	if !src.isClosed() {
+		t.Error("handle left open after shutdown during start")
+	}
+	if st := r.Status(); st.State != StateIdle {
+		t.Errorf("state = %q, want %q (nothing was published)", st.State, StateIdle)
+	}
+
+	// Shutdown is terminal: a later Start is rejected, not started.
+	if err := r.Start(); err == nil || !strings.Contains(err.Error(), "shutting down") {
+		t.Errorf("Start after shutdown = %v, want the shutting-down error", err)
 	}
 }

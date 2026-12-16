@@ -1,11 +1,13 @@
 // evdev.go — read-only evdev access for the polling-rate diagnostic.
 //
-// Measurement path: the daemon user can read /dev/input/event* directly (the
-// user is in the "input" group), and evdev broadcasts events to every client
-// without an exclusive grab (EVIOCGRAB is never issued), so the test never
-// disturbs the desktop or the mouse settings. HID++ replies and battery
-// notifications travel over hidraw, not evdev, so they can never be counted
-// as motion reports here.
+// Measurement path: the test opens the mouse's evdev node read-only. evdev
+// broadcasts events to every client and no exclusive grab is ever issued
+// (EVIOCGRAB), so the test never disturbs the desktop or the mouse
+// settings. Whether the daemon's user may read /dev/input/event* at all
+// depends on the system's device permissions; README.md documents how to
+// grant narrow read-only access. HID++ replies and battery notifications
+// travel over hidraw, not evdev, so they can never be counted as motion
+// reports here.
 //
 // Timestamps: EVIOCSCLOCKID asks evdev to stamp events with CLOCK_MONOTONIC
 // instead of the default CLOCK_REALTIME. The stamps are kernel input-layer
@@ -25,6 +27,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -38,6 +41,24 @@ const (
 	// unsigned IoctlSetInt variants across architectures.
 	eviocSclockid  = 0x400445a0
 	clockMonotonic = 1 // CLOCK_MONOTONIC
+
+	// _IOC request-number layout (asm-generic/ioctl.h): identical on every
+	// Linux architecture, so the EVIOCGBIT number can be a constant.
+	iocNrShift   = 0
+	iocTypeShift = 8  // NR bits
+	iocSizeShift = 16 // NR + type bits
+	iocDirShift  = 30 // NR + type + size bits
+	iocRead      = 2  // _IOC_READ
+
+	// eviocgbitRel is EVIOCGBIT(EV_REL, 8) = _IOC(_IOC_READ, 'E', 0x20+EV_REL,
+	// 8): ask evdev for the node's REL bitmap. REL_MAX (0x0c) fits one
+	// unsigned long, so 8 bytes carry the whole bitmap; the kernel copies the
+	// native-endian long array raw (bits_to_user in drivers/input/evdev.c).
+	eviocgbitRel = iocRead<<iocDirShift | 8<<iocSizeShift | 'E'<<iocTypeShift | (0x20+evRel)<<iocNrShift
+
+	// relMotionBits marks REL_X (bit 0) and REL_Y (bit 1) — the codes that
+	// carry pointer motion — in a REL bitmap.
+	relMotionBits = 1<<relX | 1<<relY
 
 	// evdev event codes (include/uapi/linux/input-event-codes.h).
 	evSyn      = 0x00
@@ -75,11 +96,14 @@ func (c Candidate) Describe() string {
 }
 
 // Discover scans root (a /sys/class/input-style directory) for input nodes
-// and returns one Candidate per node that has an id triplet and an eventNN
-// child. Unreadable or malformed id files make the node invisible: an unknown
-// identity never matches, so discovery fails closed instead of guessing.
-// devRoot is where the eventNN child maps to (default /dev/input); it is only
-// joined into a path, never touched here.
+// and returns one Candidate per node that has an id triplet, a REL_X/REL_Y
+// motion capability, and an eventNN child. Unreadable or malformed id files,
+// nodes that cannot report relative motion, and nodes whose capability
+// cannot be determined all make the node invisible: an unknown identity or
+// capability never matches, so discovery fails closed instead of guessing.
+// devRoot is where the eventNN child maps to (default /dev/input); it is
+// joined into a path here, and opened read-only only by the capability
+// fallback when the sysfs capabilities files are absent.
 func Discover(root, devRoot string) ([]Candidate, error) {
 	if devRoot == "" {
 		devRoot = devRootDefault
@@ -108,6 +132,9 @@ func Discover(root, devRoot string) ([]Candidate, error) {
 		event, err := findEventNode(dir)
 		if err != nil {
 			continue
+		}
+		if !nodeHasMotion(dir, filepath.Join(devRoot, event)) {
+			continue // identity alone is not enough: the node must report motion
 		}
 		name, _ := os.ReadFile(filepath.Join(dir, "name"))
 		cands = append(cands, Candidate{
@@ -154,6 +181,60 @@ func readHexID(path string) (uint16, error) {
 		return 0, err
 	}
 	return uint16(v), nil
+}
+
+// parseRelBitmap decodes the kernel's capabilities/rel bitmap file. The input
+// core prints the REL bitmap as hex words, highest word first, one word per
+// 64 bits (input_print_bitmap in drivers/input/input.c); REL_MAX (0x0c)
+// always fits a single word, and a node with no relative axes prints "0".
+// The lowest word — the last token — carries REL_X (bit 0) and REL_Y (bit 1).
+func parseRelBitmap(data []byte) (bool, error) {
+	fields := strings.Fields(string(data))
+	if len(fields) == 0 {
+		return false, errors.New("empty capabilities/rel file")
+	}
+	word, err := strconv.ParseUint(fields[len(fields)-1], 16, 64)
+	if err != nil {
+		return false, err
+	}
+	return word&relMotionBits != 0, nil
+}
+
+// ioctlMotionCapable asks evdev itself for the node's REL bitmap
+// (EVIOCGBIT), the fallback for trees without the sysfs capabilities files.
+// Strictly read-only: the node is opened without a grab and closed before
+// returning, so the desktop is never disturbed.
+func ioctlMotionCapable(path string) (bool, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY, 0)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	var bits [8]byte
+	_, _, errno := unix.Syscall(unix.SYS_IOCTL, f.Fd(), uintptr(eviocgbitRel),
+		uintptr(unsafe.Pointer(&bits[0])))
+	if errno != 0 {
+		return false, errno
+	}
+	return binary.NativeEndian.Uint64(bits[:])&relMotionBits != 0, nil
+}
+
+// nodeHasMotion reports whether the input node can deliver relative-axis
+// motion (REL_X or REL_Y). A VID/PID match alone is not enough: one USB
+// device can present several input nodes under the same identity (the X2's
+// receiver exposes mouse, keyboard, and consumer-control nodes), and only
+// nodes that report motion can carry a polling-rate measurement. The sysfs
+// capabilities/rel bitmap decides; a tree without it falls back to
+// EVIOCGBIT on the event node. Anything else — missing, malformed, or
+// unreadable — makes the node invisible, so discovery fails closed.
+func nodeHasMotion(sysfsDir, devPath string) bool {
+	if data, err := os.ReadFile(filepath.Join(sysfsDir, "capabilities", "rel")); err == nil {
+		if has, perr := parseRelBitmap(data); perr == nil {
+			return has
+		}
+	}
+	has, err := ioctlMotionCapable(devPath)
+	return err == nil && has
 }
 
 // supportedIdentities mirrors the daemon's verified PRO X2 SUPERSTRIKE USB

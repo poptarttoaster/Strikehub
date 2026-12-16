@@ -111,7 +111,9 @@ type Runner struct {
 	cur          *runState     // active test's state; nil when none
 	cancelCh     chan struct{} // closed to cancel the active test; nil when none
 	gen          int           // test generation; stale loops never write state
-	shuttingDown bool          // Shutdown ran; loops wind down silently
+	reserved     int           // generation a Start reserved while opening; 0 when none
+	cancelReq    int           // generation a Cancel claimed while Start was still opening
+	shuttingDown bool          // Shutdown ran; loops wind down silently; later Starts are rejected
 
 	sysfsRoot string
 	devRoot   string
@@ -136,32 +138,47 @@ func NewRunner(opts ...Option) *Runner {
 }
 
 // Start begins a test. It fails fast — with a clear error and no state
-// change — when one is already active, when no SUPERSTRIKE input node exists,
-// when the node choice is ambiguous, or when the device cannot be opened
-// (permission errors name the input group). On success the test is in the
-// waiting state: the measurement clock starts at the first motion frame.
+// change — when the runner is shutting down, when one is already active or
+// starting, when no SUPERSTRIKE input node exists, when the node choice is
+// ambiguous, or when the device cannot be opened. A Cancel that arrives
+// while the device is still being opened is recorded against the reserved
+// generation and honored before the test publishes. On success the test is
+// in the waiting state: the measurement clock starts at the first motion
+// frame.
 func (r *Runner) Start() error {
 	r.mu.Lock()
+	if r.shuttingDown {
+		r.mu.Unlock()
+		return errors.New("strikehub is shutting down; polling-rate test not started")
+	}
 	if r.status.active() {
 		r.mu.Unlock()
 		return errors.New("a polling-rate test is already running")
 	}
+	if r.reserved != 0 {
+		r.mu.Unlock()
+		return errors.New("a polling-rate test is already starting")
+	}
 	r.gen++
 	gen := r.gen
+	r.reserved = gen
 	r.mu.Unlock()
 
 	cands, err := Discover(r.sysfsRoot, r.devRoot)
 	if err != nil {
+		r.releaseReserved(gen)
 		return fmt.Errorf("scan input devices: %w", err)
 	}
 	cand, err := SelectX2(cands)
 	if err != nil {
+		r.releaseReserved(gen)
 		return err
 	}
 	src, err := r.openFn(cand.Path)
 	if err != nil {
+		r.releaseReserved(gen)
 		if errors.Is(err, os.ErrPermission) {
-			return fmt.Errorf("cannot read %s: permission denied — add your user to the input group and log in again (see README)", cand.Path)
+			return fmt.Errorf("cannot read %s: permission denied — see README for how to grant read-only access to the device", cand.Path)
 		}
 		return fmt.Errorf("open %s: %w", cand.Path, err)
 	}
@@ -170,39 +187,79 @@ func (r *Runner) Start() error {
 	// The idle deadline is pinned here, synchronously: the loop must not
 	// recompute it from a clock that may already have moved.
 	idleDeadline := r.now().Add(IdleTimeout)
+
+	// Publish under one lock hold, re-checking the two things that may have
+	// changed while the device was open: a Shutdown (the handle must not be
+	// left open behind us) and a Cancel claimed for this very generation.
 	r.mu.Lock()
+	if r.shuttingDown {
+		r.mu.Unlock()
+		src.Close()
+		r.releaseReserved(gen)
+		return errors.New("strikehub is shutting down; polling-rate test not started")
+	}
+	if r.cancelReq == gen {
+		r.mu.Unlock()
+		src.Close()
+		r.releaseReserved(gen)
+		return errors.New("polling-rate test cancelled before it started")
+	}
 	r.cancelCh = make(chan struct{})
 	r.cur = rs
 	r.status = Status{State: StateWaiting, Device: cand.Describe()}
+	r.reserved = 0
+	r.cancelReq = 0
 	r.mu.Unlock()
 
 	go r.loop(src, rs, gen, idleDeadline)
 	return nil
 }
 
+// releaseReserved drops the reservation (and any cancel claimed for it) made
+// by a Start of this generation. Only the still-reserved generation can match:
+// a second Start is refused while a reservation stands, so the generation can
+// never move on from under us.
+func (r *Runner) releaseReserved(gen int) {
+	r.mu.Lock()
+	if r.reserved == gen {
+		r.reserved = 0
+		r.cancelReq = 0
+	}
+	r.mu.Unlock()
+}
+
 // Cancel stops the active test and reports it immediately (the read loop
 // notices the closed channel within one slice period and closes the
-// measurement handle). It is an error when no test is in flight. The state
-// flip and the close happen under one lock hold, so two concurrent Cancels
-// cannot double-close, and an immediate restart is not blocked by the dying
-// loop.
+// measurement handle). A Cancel that arrives while a Start is still opening
+// the device is recorded against the reserved generation: Start notices it
+// before publishing and hands the test back unstarted. Only when no test is
+// in flight and none is starting is it an error. The state flip and the
+// close happen under one lock hold, so two concurrent Cancels cannot
+// double-close, and an immediate restart is not blocked by the dying loop.
 func (r *Runner) Cancel() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.status.active() || r.cancelCh == nil {
-		return errors.New("no active polling-rate test")
+	if r.status.active() {
+		r.status.State = StateCancelled
+		r.status.Message = "Test cancelled."
+		close(r.cancelCh)
+		r.cur = nil
+		return nil
 	}
-	r.status.State = StateCancelled
-	r.status.Message = "Test cancelled."
-	close(r.cancelCh)
-	return nil
+	if r.reserved != 0 {
+		// A Start is still opening the device; remember the request so Start
+		// can honor it before publishing.
+		r.cancelReq = r.reserved
+		return nil
+	}
+	return errors.New("no active polling-rate test")
 }
 
 // Shutdown marks the runner shut down and cancels any active test without
 // complaining when none is running. The daemon calls it on its way down so
 // the measurement handle is never left open: the read loop notices the flag
 // within one slice period and closes the handle. Shutdown is terminal — a
-// later Start's loop winds down immediately.
+// later Start is rejected.
 //
 // The cancel channel is dropped rather than closed here: Cancel may already
 // have closed it, and the shutting-down flag alone is enough to stop the
@@ -245,17 +302,17 @@ func (r *Runner) Status() Status {
 }
 
 // loop is the measurement goroutine. It owns src and closes it on every exit
-// path (defer), so the handle only exists while a test is active.
+// path (defer), so the handle only exists while a test is active. retire runs
+// on every exit too, dropping the references this loop still owns; a
+// superseded loop leaves the newer test's state alone.
 func (r *Runner) loop(src Source, rs *runState, gen int, idleDeadline time.Time) {
 	defer src.Close()
+	defer r.retire(gen)
 	rd := &recReader{src: src}
 
 	for {
 		// Cancellation (or supersession by a newer test) wins over everything.
-		if stop, cancelled := r.windDown(gen); stop {
-			if cancelled {
-				r.finish(gen, StateCancelled, "Test cancelled.")
-			}
+		if r.windDown(gen) {
 			return
 		}
 
@@ -286,10 +343,7 @@ func (r *Runner) loop(src Source, rs *runState, gen int, idleDeadline time.Time)
 		if err != nil {
 			// Re-check cancellation first: the read may have failed because
 			// we were cancelled (or the stream ended underneath us).
-			if stop, cancelled := r.windDown(gen); stop {
-				if cancelled {
-					r.finish(gen, StateCancelled, "Test cancelled.")
-				}
+			if r.windDown(gen) {
 				return
 			}
 			if isTimeoutErr(err) {
@@ -317,7 +371,7 @@ func (r *Runner) loop(src Source, rs *runState, gen int, idleDeadline time.Time)
 			continue
 		}
 		r.mu.Lock()
-		if r.status.State == StateWaiting {
+		if r.gen == gen && r.status.State == StateWaiting {
 			r.status.State = StateRunning
 		}
 		r.mu.Unlock()
@@ -334,34 +388,43 @@ func (r *Runner) loop(src Source, rs *runState, gen int, idleDeadline time.Time)
 	}
 }
 
-// windDown reports whether the loop must stop, and whether that is because
-// the test was cancelled (as opposed to superseded by a newer Start or a
-// Shutdown, neither of which must write state from the stale loop).
-func (r *Runner) windDown(gen int) (stop, cancelled bool) {
+// windDown reports whether the loop must stop: superseded by a newer
+// generation, shut down, the test's state has gone terminal (a Cancel owns
+// the terminal state already), or the cancel channel is closed.
+func (r *Runner) windDown(gen int) bool {
 	r.mu.Lock()
-	stopped := r.gen != gen || r.shuttingDown
+	stopped := r.gen != gen || r.shuttingDown || !activeState(r.status.State)
 	ch := r.cancelCh
 	r.mu.Unlock()
 	if stopped {
-		return true, false
+		return true
 	}
 	if ch != nil {
 		select {
 		case <-ch:
-			return true, true
+			return true
 		default:
 		}
 	}
-	return false, false
+	return false
+}
+
+// retire drops the active test's references once the loop is done. It only
+// touches state this loop still owns: a superseded loop (a newer generation
+// has started since) must not clear the new test's handles.
+func (r *Runner) retire(gen int) {
+	r.mu.Lock()
+	if r.gen == gen {
+		r.cur = nil
+		r.cancelCh = nil
+	}
+	r.mu.Unlock()
 }
 
 // sliceTick handles one quiet-slice timeout. It reports whether the loop
 // should return (finished, timed out, or cancelled).
 func (r *Runner) sliceTick(gen int, rs *runState, idleDeadline time.Time) bool {
-	if stop, cancelled := r.windDown(gen); stop {
-		if cancelled {
-			r.finish(gen, StateCancelled, "Test cancelled.")
-		}
+	if r.windDown(gen) {
 		return true
 	}
 	rs.mu.Lock()
@@ -394,12 +457,17 @@ func (r *Runner) failRead(gen int, err error) {
 }
 
 // finalize computes the statistics and moves the test to its terminal state,
-// publishing the final numbers in the same snapshot.
+// publishing the final numbers in the same snapshot. A cancel that landed
+// while the stats were computed wins: the outcome is dropped, but the
+// references this loop held are still cleared.
 func (r *Runner) finalize(gen int, rs *runState) {
 	s := rs.col.stats()
 	msg := ""
-	if !s.Reliable {
-		msg = NotEnoughMotionMsg + " — keep the mouse moving and run the test again."
+	switch {
+	case s.Drops > 0:
+		msg = fmt.Sprintf("Measurement unreliable — the kernel's event queue overran during the test (%d drops), so some motion reports may have been lost; keep the mouse moving briskly and continuously, and run the test again.", s.Drops)
+	case !s.Reliable:
+		msg = NotEnoughMotionMsg + " — keep the mouse moving briskly and continuously, and run the test again."
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -409,6 +477,8 @@ func (r *Runner) finalize(gen int, rs *runState) {
 	if !activeState(r.status.State) {
 		// Cancelled (or shut down) while the stats were computed: Cancel
 		// owns the terminal state now, so this outcome is dropped.
+		r.cur = nil
+		r.cancelCh = nil
 		return
 	}
 	r.status = Status{
@@ -430,7 +500,8 @@ func (r *Runner) finalize(gen int, rs *runState) {
 // finish moves the test to a terminal state, unless this loop's generation
 // has been superseded by a newer Start or Shutdown (stale loops never write
 // state) or the test was cancelled while this outcome was prepared (a
-// cancellation always wins over a concurrent timeout/error/complete).
+// cancellation always wins over a concurrent timeout/error/complete — the
+// outcome is dropped, but the references this loop held are still cleared).
 func (r *Runner) finish(gen int, state, msg string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -438,6 +509,8 @@ func (r *Runner) finish(gen int, state, msg string) {
 		return
 	}
 	if !activeState(r.status.State) {
+		r.cur = nil
+		r.cancelCh = nil
 		return
 	}
 	r.status.State = state

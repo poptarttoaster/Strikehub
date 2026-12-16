@@ -133,18 +133,60 @@ func TestCollectorSynDroppedDiscardsFrame(t *testing.T) {
 	// (REL_X already seen) must not be counted, and the drop must be recorded.
 	c.add(Event{Ts: baseTs, Type: evRel, Code: relX, Val: 1})
 	c.add(Event{Ts: baseTs + 1000, Type: evSyn, Code: synDropped})
-	// A clean frame afterwards still counts.
+	// The kernel keeps the newest event after the marker, so the next frame
+	// straddles the overrun: its composition is unknown and its SYN_REPORT is
+	// only the resync point — the frame counts as nothing.
 	feedMotionFrame(c, baseTs+2_000_000)
+	// A clean frame after the resync still counts.
+	feedMotionFrame(c, baseTs+3_000_000)
 
 	if c.drops != 1 {
 		t.Errorf("drops = %d, want 1", c.drops)
 	}
 	s := c.stats()
 	if s.Samples != 1 {
-		t.Errorf("samples = %d, want 1 (dropped frame not counted)", s.Samples)
+		t.Errorf("samples = %d, want 1 (dropped frame and resync frame not counted)", s.Samples)
 	}
 	if s.Drops != 1 {
 		t.Errorf("stats drops = %d, want 1", s.Drops)
+	}
+	if s.Reliable {
+		t.Errorf("a drop must make the result unreliable, got %s", s)
+	}
+}
+
+// TestCollectorDropMakesResultUnreliable pins the review requirement that any
+// queue overrun invalidates the measurement: a dense 1 kHz stream with one
+// SYN_DROPPED mid-burst still has ~1 s of clean samples around it, but the
+// timeline is incomplete, so the result must not publish a rate.
+func TestCollectorDropMakesResultUnreliable(t *testing.T) {
+	c := newCollector()
+	feedStream(c, 500, time.Millisecond) // 500 ms of clean 1 kHz motion
+	// Queue overrun mid-frame: the partial frame is lost.
+	c.add(Event{Ts: baseTs + int64(500*time.Millisecond) + 500_000, Type: evSyn, Code: synDropped})
+	offset := int64(501 * time.Millisecond) // resync 1 ms later: no gap
+	for i := 0; i < 500; i++ {
+		feedMotionFrame(c, baseTs+offset+int64(time.Duration(i)*time.Millisecond))
+	}
+
+	s := c.stats()
+	// 500 clean frames before the drop + 499 after: the first frame following
+	// the marker is the resync frame and counts as nothing, even though the
+	// drop here happened to land between frames (the client cannot know that).
+	if s.Samples != 999 {
+		t.Errorf("samples = %d, want 999 (resync frame swallowed)", s.Samples)
+	}
+	if s.Drops != 1 {
+		t.Errorf("drops = %d, want 1", s.Drops)
+	}
+	if s.Gaps != 0 {
+		t.Errorf("gaps = %d, want 0 (the resync is not a motion pause)", s.Gaps)
+	}
+	if s.Reliable {
+		t.Errorf("expected unreliable with a drop, got %s", s)
+	}
+	if s.TypicalHz != 0 {
+		t.Errorf("typical = %v Hz, want 0 for an unreliable result", s.TypicalHz)
 	}
 }
 
