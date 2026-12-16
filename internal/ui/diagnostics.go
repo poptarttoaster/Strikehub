@@ -131,6 +131,17 @@ func (a *App) startPollTest() {
 			if err != nil {
 				a.pollStart.Enable()
 				a.pollState.SetText("✖ " + err.Error())
+			} else if a.cancelPending(gen) && pollActiveState(st.State) {
+				// A cancel was recorded for this generation while the
+				// start RPC was in flight, and the daemon started the
+				// test anyway: it may have processed the cancel before
+				// the start (out-of-order delivery), leaving the start to
+				// reserve a test nobody is watching. Hand it back through
+				// the same cancel path — if the test is already gone the
+				// daemon refuses the cancel and the resync repaints — and
+				// never spawn the watcher. The cancel's own response, not
+				// this snapshot, renders the final state.
+				a.cancelPollTest()
 			} else {
 				a.applyPollStatus(&st)
 				if pollActiveState(st.State) {
@@ -151,8 +162,13 @@ func (a *App) startPollTest() {
 // cancelPollTest stops the in-flight test. It is called from the Cancel
 // button, from tab exit, from hide-to-tray, and from the window-close path.
 // A cancel that lands while the StartPollTest RPC is still in flight is
-// honoured by the daemon against the reserved generation, so the test is
-// handed back unstarted.
+// honoured by the daemon against the reserved generation — but the daemon
+// may also process the cancel before the start (both RPCs race over the
+// socket), in which case the cancel finds nothing and the start goes on to
+// reserve a test nobody is watching. The intent is therefore recorded
+// synchronously here, before the RPC leaves: the start handler and the
+// status renders check it and hand such a test back instead of reactivating
+// the UI.
 func (a *App) cancelPollTest() {
 	if !a.pollActive.Load() && !a.pollStarting.Load() {
 		return
@@ -161,6 +177,7 @@ func (a *App) cancelPollTest() {
 	// cancelled, the watcher notices the terminal state and retires, and
 	// this cancel's own response must still be allowed to repaint the UI.
 	gen := a.pollGen.Load()
+	a.pollCancelGen.Store(gen + 1)
 	a.pollCancel.Disable() // in flight: a second click must not double-cancel
 	var st pollTestView
 	go func() {
@@ -180,9 +197,22 @@ func (a *App) cancelPollTest() {
 	}()
 }
 
+// cancelPending reports whether a cancel was recorded for gen: the user
+// asked for this generation's test to be stopped, so any still-active
+// snapshot for it is stale until the cancel's own response lands. Keyed by
+// generation: a newer start supersedes the intent, so an old cancel can
+// never stop a newer test.
+func (a *App) cancelPending(gen uint64) bool {
+	return a.pollCancelGen.Load() == gen+1
+}
+
 // refreshPollStatus pulls the current test status — used to resync after a
 // failed cancel and whenever the daemon state needs re-checking. The
-// generation guard discards a response a newer start has superseded.
+// generation guard discards a response a newer start has superseded. A
+// cancel recorded for the generation does not suppress this pull: the
+// resync exists precisely for the case where the cancel failed, and an
+// active status there is the daemon's current truth, not a stale snapshot —
+// applying it re-enables Cancel so the user can retry.
 func (a *App) refreshPollStatus() {
 	gen := a.pollGen.Load()
 	var st pollTestView
@@ -237,6 +267,15 @@ func (a *App) pollTest(gen uint64) {
 				}
 				if err != nil {
 					a.pollDaemonLost(err)
+					return
+				}
+				// A cancel recorded for this generation deactivated the
+				// UI (its response is terminal); a still-active snapshot
+				// in flight when the cancel landed is stale: applying it
+				// would reactivate the UI and keep the watcher polling a
+				// test the user already handed back. A failed cancel
+				// leaves pollActive set, so its resync still renders.
+				if !a.pollActive.Load() && pollActiveState(st.State) {
 					return
 				}
 				a.applyPollStatus(&st)

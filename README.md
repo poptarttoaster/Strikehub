@@ -101,20 +101,22 @@ KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{modalias}=="hid:b0003g0102v0000046
 # Wired Superstrike (direct USB): the 046d:c0a8 identity captured from the
 # kernel USB log when the mouse was plugged in by cable.
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c0a8", MODE="0660", TAG+="uaccess"
-# Polling-rate diagnostic: the mouse's evdev event nodes, read-only. An
-# event node carries no identity of its own, so these match the input
-# device that owns it (ATTRS walks up the sysfs chain) by the same two
-# USB identities as the hidraw lines: 046d:40bd wireless, 046d:c0a8 wired.
-# Wireless verified against live sysfs with udevadm info -a.
-SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="046d", ATTRS{id/product}=="40bd", MODE="0660", TAG+="uaccess"
-SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="046d", ATTRS{id/product}=="c0a8", MODE="0660", TAG+="uaccess"
+# Polling-rate diagnostic, wireless transport: the mouse's evdev node,
+# narrowed to the verified motion interface. An event node carries no
+# identity of its own, so ATTRS walks up the sysfs chain to the input
+# device that owns it and matches its id/vendor and id/product files
+# (046d:40bd). ID_INPUT_MOUSE — set by the input_id import in
+# 60-input-id.rules, which runs before this file — keeps the match on the
+# motion interface only.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="046d", ATTRS{id/product}=="40bd", ENV{ID_INPUT_MOUSE}=="1", MODE="0660", TAG+="uaccess"
 EOF
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
-The rule grants access to the two verified Superstrike identities only — not
-to every Logitech device, and not to the receiver's own hidraw nodes. The
-wireless line matches the exact HID modalias the kernel exports for the mouse
+The hidraw lines grant access to the two verified Superstrike identities
+only — not to every Logitech device, and not to the receiver's own hidraw
+nodes. The wireless line matches the exact HID modalias the kernel exports
+for the mouse
 (`hid:b%04Xg%04Xv%08Xp%08X`, from `hid-core.c`; the `0102` group is assigned
 by `hid-logitech-dj` for every LIGHTSPEED/DJ receiver child device and is
 stable across kernel versions). The wired line matches the `046d:c0a8` USB
@@ -123,15 +125,56 @@ hidraw nodes — never the receiver's or raw USB devices — so no broader acces
 is needed; the daemon skips hidraw nodes it cannot open and reports a
 permission problem only when no accessible node answers at all.
 
-The evdev lines serve the polling-rate diagnostic, which counts the motion
+The evdev line serves the polling-rate diagnostic, which counts the motion
 reports the kernel delivers to the OS; everything else StrikeHub does runs
-over hidraw alone, so they are optional if you never run that test. An event
-node carries no device identity of its own, so those lines match the input
-device that owns the node by its USB identity — `id/vendor` and `id/product`,
-the same fields the diagnostic's discovery reads; the `ATTRS` prefix walks up
-the sysfs chain to that device, and the receiver's own nodes never match. The
-diagnostic opens the node read-only and never grabs it (no EVIOCGRAB), so
-measuring never disturbs the desktop or changes a mouse setting.
+over hidraw alone, so it is optional if you never run that test. It is the
+narrowest match the verified topology supports:
+
+- An event node carries no identity of its own, so `ATTRS{id/vendor}` and
+  `ATTRS{id/product}` walk up the sysfs chain to the input device that owns
+  the node and read its `id/vendor` / `id/product` files — the same fields
+  the diagnostic's discovery reads. On the machine the rule was verified
+  against, the wireless mouse is the only input device under the LIGHTSPEED
+  receiver, and its node (`event2`) owns `id/vendor=046d` and
+  `id/product=40bd`.
+- `ENV{ID_INPUT_MOUSE}=="1"` keeps the rule on the motion interface. The
+  flag comes from the `input_id` import in `60-input-id.rules`, which runs
+  before any `70-` rule, and the mouse's node carries it. On the verified
+  machine the keyboard and consumer-control event nodes that sit alongside
+  it belong to a different USB device (`3151:5030`) and carry no
+  `ID_INPUT_MOUSE`; the one sibling that does — that keyboard's mouse
+  collection — is excluded by the same vendor/product identity check.
+
+What the rule actually grants: `MODE="0660"` makes the node `root:input`
+read/write, and `TAG+="uaccess"` is turned by `73-seat-late.rules` into an
+ACL entry for the user logged into the seat. On the verified machine
+`getfacl /dev/input/event2` shows owner `root`, group `input`, mode
+`crw-rw----`, plus `user:<you>:rw-` — neither `input`-group membership nor
+root is involved, and no other node is touched.
+
+There is deliberately no evdev line for the wired `046d:c0a8`: the wired
+mouse was not present on the verification machine, so its interface
+topology — which event node carries the motion reports, and whether
+keyboard or consumer-control collections sit beside it — could not be
+captured, and the narrowed match above cannot be verified for it. A guessed
+line would either miss the motion node or widen access past it. To close the
+gap when the mouse is connected by cable:
+
+1. Run the diagnostic once; a permission failure names the node it tried to
+   open (`cannot read /dev/input/eventN: permission denied`).
+2. Verify that node: `readlink /sys/class/input/eventN/device` points at
+   its input device (say `inputM`), whose `id/vendor` / `id/product` should
+   read `046d` / `c0a8`, and
+   `udevadm info -q property -p /sys/class/input/eventN` should report
+   `ID_INPUT_MOUSE=1`.
+3. Check the input device's sibling event nodes:
+   `ls /sys/class/input/inputM/event*` — none should be a keyboard or
+   consumer-control collection that also carries `ID_INPUT_MOUSE`.
+4. Add the same-shaped line with `ATTRS{id/product}=="c0a8"`; keep the
+   wireless line if you use both transports.
+
+The diagnostic opens the node read-only and never grabs it (no EVIOCGRAB),
+so measuring never disturbs the desktop or changes a mouse setting.
 
 Then replug the dongle (or reboot).
 

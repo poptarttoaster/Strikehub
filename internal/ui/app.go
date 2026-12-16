@@ -316,7 +316,16 @@ type App struct {
 	pollActive   atomic.Bool
 	pollStarting atomic.Bool
 	pollGen      atomic.Uint64
-	prevTab      string // previous tab name, for cancel-on-exit
+	// pollCancelGen records the generation a cancel was requested for,
+	// stored as gen+1 (0 = none). The user's cancel — Cancel button, tab
+	// exit, hide-to-tray, window close — is recorded synchronously before
+	// its RPC leaves, because the daemon may process the cancel before the
+	// start (both RPCs race over the socket): the start then reserves a
+	// test nobody is watching, and its response must not reactivate the UI
+	// or spawn a watcher. Keyed by generation, so a later start supersedes
+	// the intent and an old cancel can never stop a newer test.
+	pollCancelGen atomic.Uint64
+	prevTab       string // previous tab name, for cancel-on-exit
 
 	// settings
 	hitsEntry   *widget.Entry
@@ -408,6 +417,10 @@ func Run() error {
 		// best-effort: the daemon cancels any orphaned test on its own
 		// shutdown and bounds it by TestDuration / IdleTimeout regardless.
 		if a.pollActive.Load() || a.pollStarting.Load() {
+			// Record the intent before the RPC leaves: a start response or
+			// watcher render that still runs while the process winds down
+			// must not reactivate a test the user just closed away.
+			a.pollCancelGen.Store(a.pollGen.Load() + 1)
 			go func() {
 				_ = a.client.Call("CancelPollTest", nil, nil)
 			}()
