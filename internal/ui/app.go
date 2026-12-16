@@ -110,6 +110,10 @@ type profileView struct {
 	DPIX    int    `json:"dpiX"`
 	DPIY    int    `json:"dpiY"`
 	RateHz  int    `json:"rateHz"`
+	// LOD is the lift-off distance stored for the profile's edited DPI
+	// stage (1 = Low, 2 = Medium, 3 = High); nil when the sector's layout
+	// evidence does not hold or the stage carries no LOD.
+	LOD *int `json:"lod,omitempty"`
 }
 
 type liveView struct {
@@ -153,6 +157,11 @@ type softwareState struct {
 	// 0 = off, otherwise 100..1000 ms in steps of 10 (volatile; re-applied
 	// on connect).
 	BunnyHopMs *int `json:"bunnyHopMs,omitempty"`
+	// LOD is the lift-off distance setting (1 = Low, 2 = Medium, 3 = High);
+	// nil means "never configured" — applying leaves the device's current
+	// LOD alone (volatile; re-applied on connect, deferred while the
+	// gaming surface is Off).
+	LOD *int `json:"lod,omitempty"`
 }
 
 type softwareProfileView struct {
@@ -295,6 +304,8 @@ type App struct {
 	// gaming tab
 	surfaceSel  *widget.Select
 	surfaceHint *widget.Label
+	lodSel      *widget.Select
+	lodHint     *widget.Label
 	bhopEntry   *widget.Entry
 	bhopHint    *widget.Label
 	bhopDeb     *debouncer

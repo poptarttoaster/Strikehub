@@ -58,6 +58,16 @@ type Software struct {
 	// before this field existed unmarshal to nil, so a daemon update never
 	// silently writes an unwanted off.
 	BunnyHopMs *int `json:"bunnyHopMs,omitempty"`
+
+	// LOD is the lift-off distance setting (1 = Low, 2 = Medium, 3 = High;
+	// hidpp.LOD*): nil means "never configured" — apply leaves the device's
+	// current LOD alone. The pointer keeps upgrades migration-safe — configs
+	// saved before this field existed unmarshal to nil, so a daemon update
+	// never silently flips the user's lift-off distance. The setting is
+	// volatile on the device and only takes effect while the gaming surface
+	// is Auto or On, so apply re-issues it on every connect (deferring while
+	// the surface is Off).
+	LOD *int `json:"lod,omitempty"`
 }
 
 // SoftwareProfile is a named, unlimited-count software-mode preset. Without
@@ -266,6 +276,12 @@ func clampSoftware(s *Software) {
 	if s.BunnyHopMs != nil && *s.BunnyHopMs != 0 &&
 		(*s.BunnyHopMs < 100 || *s.BunnyHopMs > 1000 || *s.BunnyHopMs%10 != 0) {
 		s.BunnyHopMs = nil
+	}
+	// Lift-off distance: only 1/2/3 are encodable (the 0x2202 fn6 lod byte);
+	// anything else reverts to "never configured" so apply leaves the device
+	// alone instead of writing a reserved value.
+	if s.LOD != nil && (*s.LOD < 1 || *s.LOD > 3) {
+		s.LOD = nil
 	}
 }
 

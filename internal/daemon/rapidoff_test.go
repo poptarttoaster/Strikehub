@@ -52,6 +52,23 @@ type fakeApplyMouse struct {
 	// the daemon's ErrUnsupported silent-skip discipline is testable.
 	noSurface bool
 	noBhop    bool
+
+	// Extended DPI + lift-off distance (0x2202 at index 8). extDPILOD
+	// opts the feature in (default off: the tests above run against the
+	// classic 0x2201 wire). extCaps is the sensor-capabilities byte fn1
+	// reports (bit 0 = independent DPI_Y, bit 1 = LOD control; newApplyFake
+	// defaults it to 0x03). hwDPIY/lodByte are the Y axis and the fn5 LOD
+	// byte the fake reports — the LOD byte is the documented stale getter,
+	// so tests script it independently of the fn6 writes. lodErrCode, when
+	// non-zero, refuses every fn6 write with that device error code;
+	// lodWrites records the fn6 parameter sets as received
+	// ([sensor, Xhi, Xlo, Yhi, Ylo, lod]).
+	extDPILOD  bool
+	extCaps    byte
+	hwDPIY     int
+	lodByte    byte
+	lodErrCode byte
+	lodWrites  [][]byte
 }
 
 func (f *fakeApplyMouse) serve() {
@@ -70,11 +87,17 @@ func (f *fakeApplyMouse) serve() {
 		case idx == 0x00 && fn == 0 && len(params) >= 2: // IRoot: feature lookup
 			id := uint16(params[0])<<8 | uint16(params[1])
 			f.mu.Lock()
-			noSurface, noBhop := f.noSurface, f.noBhop
+			noSurface, noBhop, extDPILOD := f.noSurface, f.noBhop, f.extDPILOD
 			f.mu.Unlock()
 			switch id {
 			case 0x2201: // classic adjustable DPI at index 1
 				f.respond(idx, req[3], 0x01, 0x00)
+			case 0x2202: // extended DPI + lift-off distance at index 8 (opt-in)
+				if extDPILOD {
+					f.respond(idx, req[3], 0x08, 0x00)
+				} else {
+					f.respond(idx, req[3], 0x00, 0x00) // absent: classic wire only
+				}
 			case 0x8060: // classic report rate at index 2
 				f.respond(idx, req[3], 0x02, 0x00)
 			case 0x1B0C: // analog buttons at index 5
@@ -164,6 +187,31 @@ func (f *fakeApplyMouse) serve() {
 			f.respond(idx, req[3])
 		case idx == 0x07 && fn == 0x00: // bunny-hop get: no getter, reads zeros
 			f.respond(idx, req[3], 0x00, 0x00, 0x00, 0x00)
+		case idx == 0x08 && fn == 0x01: // sensor caps: [_, _, caps] (bit 0 DPI-Y, bit 1 LOD)
+			f.mu.Lock()
+			caps := f.extCaps
+			f.mu.Unlock()
+			f.respond(idx, req[3], 0x00, 0x00, caps)
+		case idx == 0x08 && fn == 0x05: // current DPI + LOD: 10 params
+			f.mu.Lock()
+			x, y, lod := f.hwDPI, f.hwDPIY, f.lodByte
+			f.mu.Unlock()
+			f.respond(idx, req[3], 0x00, byte(x>>8), byte(x&0xFF), 0x00, 0x00,
+				byte(y>>8), byte(y&0xFF), 0x00, 0x00, lod)
+		case idx == 0x08 && fn == 0x06 && len(params) >= 6: // DPI + LOD set
+			f.mu.Lock()
+			if f.lodErrCode != 0 {
+				code := f.lodErrCode
+				f.mu.Unlock()
+				f.respondErrorCode(idx, req[3], code)
+				continue
+			}
+			f.hwDPI = int(params[1])<<8 | int(params[2])
+			f.hwDPIY = int(params[3])<<8 | int(params[4])
+			f.lodByte = params[5]
+			f.lodWrites = append(f.lodWrites, append([]byte(nil), params...))
+			f.mu.Unlock()
+			f.respond(idx, req[3])
 		default:
 			// Unknown call: a well-formed empty success keeps the daemon
 			// from stalling on a timeout.
@@ -185,7 +233,13 @@ func (f *fakeApplyMouse) respond(idx, fnByte byte, params ...byte) {
 
 // respondError writes a well-formed HID++ 2.0 error referencing the request.
 func (f *fakeApplyMouse) respondError(idx, fnByte byte) {
-	if _, err := f.w.Write([]byte{0x11, 0xFF, 0x8F, idx, fnByte, 0x09}); err != nil {
+	f.respondErrorCode(idx, fnByte, 0x09)
+}
+
+// respondErrorCode writes a well-formed HID++ 2.0 error carrying the given
+// device error code (0x08 busy, 0x09 unsupported, …).
+func (f *fakeApplyMouse) respondErrorCode(idx, fnByte, code byte) {
+	if _, err := f.w.Write([]byte{0x11, 0xFF, 0x8F, idx, fnByte, code}); err != nil {
 		f.t.Errorf("fake mouse write: %v", err)
 	}
 }
@@ -229,7 +283,7 @@ func newApplyFake(t *testing.T) (*hidpp.Device, *fakeApplyMouse, func()) {
 	devSide := os.NewFile(uintptr(fds[0]), "strikehub-fake-dev")
 	testSide := os.NewFile(uintptr(fds[1]), "strikehub-fake-test")
 
-	fm := &fakeApplyMouse{t: t, w: testSide}
+	fm := &fakeApplyMouse{t: t, w: testSide, extCaps: 0x03} // DPI-Y + LOD capability bits set
 	dev := hidpp.NewDevice(devSide, "/dev/fake-hidraw", 0xFF)
 	dev.Timeout = 10 * time.Second
 

@@ -22,6 +22,15 @@ import (
 
 var slotLabels = []string{"Slot 1", "Slot 2", "Slot 3", "Slot 4", "Slot 5"}
 
+// profileLOD renders an optional lift-off distance for list signatures:
+// 0 = not established / never configured, 1..3 = Low/Medium/High.
+func profileLOD(lod *int) int {
+	if lod == nil {
+		return 0
+	}
+	return *lod
+}
+
 func (a *App) buildProfiles() fyne.CanvasObject {
 	a.updaters = append(a.updaters, a.updateProfiles)
 	a.onboardBox = container.NewVBox(widget.NewLabel("Loading profiles…"))
@@ -82,7 +91,7 @@ func (a *App) updateProfiles(s stateSnapshot) {
 	// onboard list
 	sig := fmt.Sprintf("%d|%d|%d|%v|%d", s.ActiveSlot, s.DefaultSlot, s.Locked.Slot, s.Locked.Enabled, s.Mode)
 	for _, p := range s.Profiles {
-		sig += fmt.Sprintf("|%d:%v:%s:%d:%d:%d", p.Slot, p.Enabled, p.Name, p.DPIX, p.DPIY, p.RateHz)
+		sig += fmt.Sprintf("|%d:%v:%s:%d:%d:%d:%d", p.Slot, p.Enabled, p.Name, p.DPIX, p.DPIY, p.RateHz, profileLOD(p.LOD))
 	}
 	if sig != a.onboardSig {
 		a.onboardSig = sig
@@ -104,7 +113,7 @@ func (a *App) updateProfiles(s stateSnapshot) {
 	// software presets
 	ssig := fmt.Sprintf("%d", s.ActiveSlot)
 	for _, sp := range s.SoftwareProfiles {
-		ssig += fmt.Sprintf("|%s:%v:%d:%d:%d", sp.Name, sp.Active, sp.Software.DPIX, sp.Software.RateHz, sp.Software.AnalogL.Actuation)
+		ssig += fmt.Sprintf("|%s:%v:%d:%d:%d:%d", sp.Name, sp.Active, sp.Software.DPIX, sp.Software.RateHz, sp.Software.AnalogL.Actuation, profileLOD(sp.Software.LOD))
 	}
 	if ssig != a.softSig {
 		a.softSig = ssig
@@ -146,8 +155,14 @@ func (a *App) onboardCard(p profileView, s stateSnapshot) fyne.CanvasObject {
 	if !p.Enabled {
 		badges = append(badges, "disabled")
 	}
-	info := wrapText(widget.NewLabel(fmt.Sprintf("%d × %d DPI · %d Hz · %s",
-		p.DPIX, p.DPIY, p.RateHz, strings.Join(badges, " · "))))
+	// The lift-off distance belongs to the edited DPI stage (the one the
+	// DPI fields address); it is only shown when the sector's layout
+	// evidence holds and the stage carries a level.
+	infoText := fmt.Sprintf("%d × %d DPI · %d Hz", p.DPIX, p.DPIY, p.RateHz)
+	if p.LOD != nil {
+		infoText += " · LOD " + strings.ToLower(hidpp.LODName(*p.LOD))
+	}
+	info := wrapText(widget.NewLabel(infoText + " · " + strings.Join(badges, " · ")))
 	info.TextStyle = fyne.TextStyle{Italic: true}
 
 	enabled := widget.NewCheck("Enabled", nil)
@@ -229,12 +244,26 @@ func (a *App) openEditProfileDialog(p profileView) {
 		rateSel.SetSelectedIndex(0)
 	}
 
+	// Lift-off distance for the edited DPI stage — beside the DPI fields,
+	// because the stored LOD byte belongs to the stage they address. The
+	// daemon decodes it from the sector only when the extended-DPI layout
+	// evidence holds (ProfileView.LOD); empty means unknown or not set,
+	// and saving without a selection leaves the stored value alone.
+	lodSel := widget.NewSelect([]string{"Low", "Medium", "High"}, nil)
+	if lod := profileLOD(p.LOD); lod >= 1 && lod <= 3 {
+		lodSel.SetSelectedIndex(lod - 1)
+	}
+	lodHint := wrapText(widget.NewLabel("Stored lift-off distance for the DPI stage above. Empty = not established or not set; saving without a selection does not change it. The write is refused unless the sector exhibits the established extended-DPI stage layout."))
+	lodHint.TextStyle = fyne.TextStyle{Italic: true}
+
 	enabled := widget.NewCheck("Profile enabled", nil)
 	enabled.SetChecked(p.Enabled)
 
 	content := container.NewVBox(
 		container.NewBorder(nil, nil, widget.NewLabel("Name"), nil, nameEntry),
 		fields,
+		container.NewBorder(nil, nil, widget.NewLabel("Lift-off distance"), nil, lodSel),
+		lodHint,
 		container.NewBorder(nil, nil, widget.NewLabel("Rate"), nil, rateSel),
 		enabled,
 	)
@@ -251,6 +280,9 @@ func (a *App) openEditProfileDialog(p profileView) {
 				"name":    strings.TrimSpace(nameEntry.Text),
 				"enabled": enabled.Checked,
 				"rateHz":  rate,
+			}
+			if i := lodSel.SelectedIndex(); i >= 0 {
+				patch["lod"] = i + 1 // selector 0..2 = wire 1..3 (Low/Medium/High)
 			}
 			if link.Checked {
 				x := entryInt(dpiEntry, p.DPIX)
@@ -389,6 +421,9 @@ func (a *App) renderSoftware(s stateSnapshot) {
 		if sw.BunnyHopMs != nil && *sw.BunnyHopMs > 0 {
 			summaryText += fmt.Sprintf(" · bhop %d ms", *sw.BunnyHopMs)
 		}
+		if lod := profileLOD(sw.LOD); lod >= 1 && lod <= 3 {
+			summaryText += " · LOD " + strings.ToLower(hidpp.LODName(lod))
+		}
 		summary := wrapText(widget.NewLabel(summaryText))
 		summary.TextStyle = fyne.TextStyle{Italic: true}
 
@@ -511,6 +546,7 @@ func (a *App) openEditPresetDialog(sp softwareProfileView) {
 			// tab is where they change live).
 			SurfaceMode: sw.SurfaceMode,
 			BunnyHopMs:  sw.BunnyHopMs,
+			LOD:         sw.LOD,
 		}
 		a.mutate("SaveSoftwareProfile", map[string]any{"name": sp.Name, "software": newSW})
 		a.softStatus.SetText("Updated preset " + sp.Name)

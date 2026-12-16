@@ -11,12 +11,13 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-// The Gaming tab merges the former Haptics tab with the two host-mode
-// gaming features verified on this device: the click-settings cards
-// (analog buttons, feature 0x1B0C), the scroll-wheel bunny-hop filter
-// (0x80E0) and the gaming-surface mode (ModeStatus 0x8090). It is one
-// scrollable tab ordered Click settings → Scroll wheel (BHOP) → Sensor
-// (gaming surface mode). The bunny hop and surface settings are
+// The Gaming tab merges the former Haptics tab with the host-mode gaming
+// features verified on this device: the click-settings cards (analog
+// buttons, feature 0x1B0C), the scroll-wheel bunny-hop filter (0x80E0),
+// the gaming-surface mode (ModeStatus 0x8090) and the lift-off distance
+// (sensor feature 0x2202 fn6). It is one scrollable tab ordered Click
+// settings → Scroll wheel (BHOP) → Sensor (gaming surface mode +
+// lift-off distance). The bunny hop, surface and LOD settings are
 // software-mode features — in onboard mode the daemon refuses the write
 // (host features with no verified onboard encoding), so the hints point at
 // the mode selector.
@@ -25,11 +26,18 @@ import (
 // falling back to the mode the device reports; the bunny-hop field is a
 // typed entry like the DPI fields (debounced, Enter applies immediately)
 // because the device has no getter for it — only the configured value is
-// known.
+// known. The LOD selector shows the configured level only: the fn5 LOD
+// getter byte is stale on this firmware (og.md), so the device's current
+// LOD is not readable — never show it as if it were live.
 
 // surfaceModeNames maps the selector index to the ModeStatus status1 bits
 // 1-2 encoding (0 = Auto, 1 = On, 2 = Off), matching hidpp.Surface*.
 var surfaceModeNames = []string{"Auto", "On", "Off"}
+
+// lodNames maps the selector index to the SetLOD encoding: 0 = "do not
+// set" (the daemon removes the preference; the device keeps its current
+// lift-off distance), 1..3 = the wire levels matching hidpp.LOD*.
+var lodNames = []string{"Do not set", "Low", "Medium", "High"}
 
 func (a *App) buildGaming() fyne.CanvasObject {
 	a.updaters = append(a.updaters, a.updateGaming)
@@ -82,7 +90,7 @@ func (a *App) buildGaming() fyne.CanvasObject {
 		a.bhopHint,
 	))
 
-	// --- sensor (gaming surface) ---
+	// --- sensor (gaming surface + lift-off distance) ---
 	a.surfaceSel = widget.NewSelect(surfaceModeNames, func(sel string) {
 		if a.syncingActive() {
 			return
@@ -96,9 +104,24 @@ func (a *App) buildGaming() fyne.CanvasObject {
 	})
 	a.surfaceHint = wrapText(widget.NewLabel("Loading…"))
 	a.surfaceHint.TextStyle = fyne.TextStyle{Italic: true}
-	surfaceCard := panel("Sensor — gaming surface mode", "", container.NewVBox(
-		container.NewBorder(nil, nil, widget.NewLabel("Mode"), nil, a.surfaceSel),
+	a.lodSel = widget.NewSelect(lodNames, func(sel string) {
+		if a.syncingActive() {
+			return
+		}
+		a.userTouch()
+		i := a.lodSel.SelectedIndex()
+		if i < 0 {
+			return
+		}
+		a.mutate("SetLOD", map[string]any{"lod": i})
+	})
+	a.lodHint = wrapText(widget.NewLabel("Loading…"))
+	a.lodHint.TextStyle = fyne.TextStyle{Italic: true}
+	sensorCard := panel("Sensor", "", container.NewVBox(
+		container.NewBorder(nil, nil, widget.NewLabel("Gaming surface mode"), nil, a.surfaceSel),
 		a.surfaceHint,
+		container.NewBorder(nil, nil, widget.NewLabel("Lift-off distance"), nil, a.lodSel),
+		a.lodHint,
 	))
 
 	return container.NewVScroll(container.NewPadded(container.NewVBox(
@@ -106,7 +129,7 @@ func (a *App) buildGaming() fyne.CanvasObject {
 		layoutGap(14),
 		bhopCard,
 		layoutGap(10),
-		surfaceCard,
+		sensorCard,
 	)))
 }
 
@@ -176,6 +199,23 @@ func (a *App) updateGaming(s stateSnapshot) {
 		a.surfaceHint.SetText("G HUB's “Gaming surface” setting: Auto lets the mouse decide, On/Off force the mode. Every write is verified by reading the mode back (ModeStatus 0x8090).")
 	} else {
 		a.surfaceHint.SetText("Gaming surface is a host-mode setting — switch the mode selector on the Dashboard to Software to change it.")
+	}
+
+	// Lift-off distance: the fn5 LOD getter byte is stale on this firmware
+	// (og.md), so the selector shows the configured preference only — nil
+	// (never configured) shows “Do not set”. There is no live fallback:
+	// the device's current LOD cannot be read reliably.
+	want = 0
+	if s.Software.LOD != nil {
+		want = *s.Software.LOD
+	}
+	if want != a.lodSel.SelectedIndex() && !a.recentEdit() && !a.syncingActive() {
+		a.withSync(func() { a.lodSel.SetSelectedIndex(want) })
+	}
+	if s.Mode == 2 {
+		a.lodHint.SetText("Lift-off distance: how high above the surface the sensor still tracks. The write is confirmed by the 0x2202 fn6 acknowledgement plus a DPI read-back of the same transaction — the LOD getter byte is stale, so the device's current level is not shown. Only applies while the gaming surface is Auto or On; volatile — StrikeHub re-applies it on every connect. “Do not set” leaves the device's current lift-off distance alone.")
+	} else {
+		a.lodHint.SetText("Lift-off distance is a host-mode setting — switch the mode selector on the Dashboard to Software to change it.")
 	}
 
 	// Bunny hop: the device has no getter, so only the configured value is

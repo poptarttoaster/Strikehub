@@ -42,6 +42,13 @@ type ProfileView struct {
 	DPIX    int    `json:"dpiX"`
 	DPIY    int    `json:"dpiY"`
 	RateHz  int    `json:"rateHz"`
+	// LOD is the lift-off distance stored for the profile's edited DPI
+	// stage (1 = Low, 2 = Medium, 3 = High), decoded from the sector's
+	// extended-DPI record when the layout evidence holds; nil when the
+	// layout is not established or the stage carries no LOD. Unlike the
+	// live fn5 getter, the onboard byte is stored state, so a decoded
+	// value is meaningful.
+	LOD *int `json:"lod,omitempty"`
 }
 
 // LiveView is the device's currently reported state (may lag the truth on
@@ -138,10 +145,14 @@ func (d *Daemon) Snapshot() Snapshot {
 		s.Battery = &BatteryView{Percent: d.battery.Percent, Charging: d.battery.Charging, Available: d.battery.Available}
 	}
 	for _, p := range d.profiles {
-		s.Profiles = append(s.Profiles, ProfileView{
+		v := ProfileView{
 			Slot: p.Index, Sector: p.Sector, Enabled: p.Enabled, Name: p.Name,
 			DPIX: p.DPIX, DPIY: p.DPIY, RateHz: p.ReportRateHz,
-		})
+		}
+		if lod, ok := hidpp.ProfileStageLOD(p.Raw); ok {
+			v.LOD = &lod
+		}
+		s.Profiles = append(s.Profiles, v)
 	}
 	if d.connected {
 		lv := &LiveView{DPI: d.liveDPI, RateHz: d.liveRate, RateSupported: d.rateSupport}
@@ -459,6 +470,7 @@ type verifyDevice interface {
 	AnalogConfig(button int) (hidpp.AnalogConfig, error)
 	CurrentProfileSector() (int, error)
 	GamingSurface() (int, error)
+	LODStatus() (bool, int, error)
 }
 
 // verifyVerdict buckets one verification pass. Every checked field lands in
@@ -570,6 +582,26 @@ func verifyAppliedOn(dev verifyDevice, mode int, sw store.Software, defSlot int,
 				v.Mismatched = append(v.Mismatched, fmt.Sprintf("gaming surface is %s, wanted %s", hidpp.SurfaceName(s), hidpp.SurfaceName(*sw.SurfaceMode)))
 			}
 		}
+		// Lift-off distance: verified only when the config carries a
+		// setting (nil = never configured — nothing desired to compare).
+		// The fn5 LOD byte is documented stale (og.md: "The getter can
+		// still report stale state"), so a getter mismatch is never a
+		// failure: a positive match is meaningful confirmation, while the
+		// fn6 acknowledgement plus the DPI read-back inside SetLOD is the
+		// write's confirmation. Capability absence is bucketed unsupported
+		// (never blocks); a failed read stays unconfirmed like every other
+		// field (review M2).
+		if sw.LOD != nil {
+			capable, lod, err := dev.LODStatus()
+			switch {
+			case err != nil:
+				v.addReadProblem("lift-off distance", err)
+			case !capable:
+				v.Unsupported = append(v.Unsupported, "lift-off distance not exposed by this device")
+			case lod != *sw.LOD:
+				// Stale getter (og.md): not evidence of a failed write.
+			}
+		}
 		for b, s := range [2]store.AnalogSet{sw.AnalogL, sw.AnalogR} {
 			a, err := dev.AnalogConfig(b)
 			if err != nil {
@@ -668,6 +700,38 @@ func (d *Daemon) applySoftware(dev *hidpp.Device, sw store.Software) error {
 			d.mu.Unlock()
 		}
 	}
+	// Lift-off distance: only written when the config actually carries a
+	// setting (nil = never configured — leave the device's current LOD
+	// alone). The LOD write is only available while the gaming surface is
+	// Auto or On (og.md), so with the effective surface Off the write is
+	// deferred like the rate ceiling: retrying the same write on the same
+	// connection cannot succeed, and the rest of the settings still get
+	// written first. The effective surface is the mode just written (the
+	// verified block above cached it) when the config carries one;
+	// otherwise the cached live surface decides, and an unknown surface (a
+	// device without 0x8090, or a cache that never filled) still attempts
+	// the write — a sensor without the LOD capability fails with
+	// ErrUnsupported, which stays silent.
+	lodDeferred := false
+	if sw.LOD != nil {
+		surface := -1
+		if sw.SurfaceMode != nil {
+			surface = *sw.SurfaceMode
+		} else {
+			d.mu.Lock()
+			if d.surfaceOK {
+				surface = d.liveSurface
+			}
+			d.mu.Unlock()
+		}
+		if surface == hidpp.SurfaceOff {
+			lodDeferred = true
+		} else if err := dev.SetLOD(*sw.LOD); err != nil {
+			if !errors.Is(err, hidpp.ErrUnsupported) {
+				warns = append(warns, fmt.Sprintf("lift-off distance %s: %v", hidpp.LODName(*sw.LOD), err))
+			}
+		}
+	}
 	// Bunny hop is volatile on the device (fn0 has no getter), so the
 	// configured value is re-issued on every apply: 0 = off keeps the wire
 	// and the config in agreement even after a power cycle or a G HUB
@@ -683,8 +747,15 @@ func (d *Daemon) applySoftware(dev *hidpp.Device, sw store.Software) error {
 			}
 		}
 	}
-	if rateDeferred {
-		msg := fmt.Sprintf("report rate %d Hz deferred: current connection supports up to %d Hz (8000 Hz needs LIGHTSPEED wireless)", sw.RateHz, ceiling)
+	if rateDeferred || lodDeferred {
+		var reasons []string
+		if rateDeferred {
+			reasons = append(reasons, fmt.Sprintf("report rate %d Hz deferred: current connection supports up to %d Hz (8000 Hz needs LIGHTSPEED wireless)", sw.RateHz, ceiling))
+		}
+		if lodDeferred {
+			reasons = append(reasons, "lift-off distance deferred: gaming surface is Off (LOD only applies with Auto or On)")
+		}
+		msg := strings.Join(reasons, "; ")
 		if len(warns) > 0 {
 			msg = strings.Join(warns, "; ") + "; " + msg
 		}
@@ -1275,6 +1346,77 @@ func (d *Daemon) setBunnyHopMs(ms int) error {
 	return nil
 }
 
+// setLOD stores and applies the lift-off distance (LOD): 1 = Low, 2 =
+// Medium, 3 = High; 0 removes the setting ("do not set" — the device
+// keeps its current lift-off distance and apply stops re-issuing one,
+// like bunny hop's 0 = off). The device has no reliable getter for this
+// setting — the fn5 LOD byte is documented stale (og.md) — so the
+// confirmation is the fn6 acknowledgement plus the DPI read-back of the
+// same transaction (hidpp.Device.SetLOD), and the setting is volatile:
+// applySoftware re-issues it on every connect. The LOD write is only
+// available while the gaming surface is Auto or On (og.md): with the
+// surface known to be Off the write is deferred like the rate ceiling —
+// retrying the same write on the same connection cannot succeed — while
+// an unknown surface (offline, or a device that never confirmed 0x8090)
+// still attempts the write: a sensor without the LOD capability fails
+// with ErrUnsupported.
+func (d *Daemon) setLOD(lod int) error {
+	d.txnMu.Lock() // one settings transaction: persist + write (review M1)
+	defer d.txnMu.Unlock()
+	if lod < 0 || lod > hidpp.LODHigh {
+		return fmt.Errorf("lift-off distance %d out of range (1 = Low, 2 = Medium, 3 = High, 0 = do not set)", lod)
+	}
+	d.mu.Lock()
+	if d.cfg.Mode != store.ModeSoftware {
+		d.mu.Unlock()
+		return errors.New("lift-off distance requires software mode; it is a host-mode feature")
+	}
+	if lod == 0 {
+		// Remove the preference: config-only — the device keeps its
+		// current lift-off distance, so nothing is written and no
+		// pending retry is created (apply skips a nil LOD).
+		d.cfg.Software.LOD = nil
+		d.mu.Unlock()
+		if err := store.SaveConfig(d.cfg); err != nil {
+			return err
+		}
+		d.trayUpdate()
+		return nil
+	}
+	// Surface Off defers the write (the gate above); the surface state is
+	// only known once the device confirmed 0x8090 and a read landed, so
+	// an unknown surface attempts the write instead.
+	surfaceOff := d.connected && d.surfaceOK && d.liveSurface == hidpp.SurfaceOff
+	// Store a pointer so "never configured" (nil) stays distinct from an
+	// explicit level in the persisted config.
+	l := lod
+	d.cfg.Software.LOD = &l
+	d.mu.Unlock()
+	if err := store.SaveConfig(d.cfg); err != nil {
+		return err
+	}
+	if surfaceOff {
+		why := "lift-off distance deferred: gaming surface is Off (LOD only applies with Auto or On)"
+		d.notePendingDeferred(why)
+		return &deferredError{msg: why}
+	}
+
+	err := d.withDevice(func(dev *hidpp.Device) error {
+		return dev.SetLOD(lod)
+	})
+	if errors.Is(err, ErrNotConnected) {
+		return nil // stored; the live setter runs on connect
+	}
+	if err != nil {
+		if !errors.Is(err, hidpp.ErrUnsupported) {
+			d.notePendingFailure(fmt.Sprintf("lift-off distance %s: %v", hidpp.LODName(lod), err))
+		}
+		return err
+	}
+	d.trayUpdate()
+	return nil
+}
+
 // ---------------------------------------------------------------------------
 // Profile management
 // ---------------------------------------------------------------------------
@@ -1285,6 +1427,7 @@ type profilePatch struct {
 	DPIX    *int    `json:"dpiX"`
 	DPIY    *int    `json:"dpiY"`
 	RateHz  *int    `json:"rateHz"`
+	LOD     *int    `json:"lod"`
 }
 
 func (d *Daemon) slotSector(slot int) (int, error) {
@@ -1438,6 +1581,15 @@ func (d *Daemon) writeProfile(slot int, patch profilePatch) error {
 		}
 		haveRes = true
 	}
+	// Pure validation that does not need the device: the LOD level. The
+	// layout/stage-mapping evidence gate lives in hidpp.WriteProfileLOD —
+	// a sector that does not exhibit the established extended-DPI layout is
+	// refused there with the exact missing evidence and zero writes.
+	if patch.LOD != nil {
+		if *patch.LOD < hidpp.LODLow || *patch.LOD > hidpp.LODHigh {
+			return fmt.Errorf("lift-off distance must be %d (Low), %d (Medium) or %d (High)", hidpp.LODLow, hidpp.LODMedium, hidpp.LODHigh)
+		}
+	}
 
 	// All writes in one device session: the profile cannot be left
 	// half-written by a device swap, and the cached-list refresh rides the
@@ -1456,6 +1608,11 @@ func (d *Daemon) writeProfile(slot int, patch profilePatch) error {
 		if haveRes {
 			if err := dev.WriteProfileResolution(sector, resX, resY); err != nil {
 				return fmt.Errorf("set resolution: %w", err)
+			}
+		}
+		if patch.LOD != nil {
+			if err := dev.WriteProfileLOD(sector, *patch.LOD); err != nil {
+				return fmt.Errorf("set lift-off distance: %w", err)
 			}
 		}
 		if patch.RateHz != nil {

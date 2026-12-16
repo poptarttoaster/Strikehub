@@ -960,6 +960,18 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		}
 		return d.Snapshot(), nil
 
+	case "SetLOD":
+		var p struct {
+			Lod int `json:"lod"`
+		}
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		if err := d.setLOD(p.Lod); err != nil {
+			return nil, err
+		}
+		return d.Snapshot(), nil
+
 	case "ImportHits":
 		var p struct {
 			Code string `json:"code"`

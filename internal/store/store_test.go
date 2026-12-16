@@ -190,6 +190,112 @@ func TestBunnyHopClampRoundTrip(t *testing.T) {
 	}
 }
 
+// TestLODClampRoundTrip pins the persistence semantics of the lift-off
+// distance pointer: nil stays "never configured", the three encodable
+// values (1/2/3 — the fn6 LOD byte) round-trip unchanged, and anything
+// else reverts to "never configured" instead of writing a reserved byte
+// the user never asked for.
+func TestLODClampRoundTrip(t *testing.T) {
+	useTempDir(t)
+	cfg := DefaultConfig()
+	if cfg.Software.LOD != nil {
+		t.Fatal("default config must carry no lift-off distance")
+	}
+
+	intPtr := func(v int) *int { return &v }
+	cases := []struct {
+		name string
+		in   *int
+		want *int
+	}{
+		{"never configured", nil, nil},
+		{"low", intPtr(1), intPtr(1)},
+		{"medium", intPtr(2), intPtr(2)},
+		{"high", intPtr(3), intPtr(3)},
+		{"zero is not encodable", intPtr(0), nil},
+		{"beyond high", intPtr(4), nil},
+		{"negative", intPtr(-1), nil},
+	}
+	for _, tc := range cases {
+		cfg.Software.LOD = tc.in
+		if err := SaveConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+		got, err := LoadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case tc.want == nil && got.Software.LOD != nil:
+			t.Errorf("%s: got %d, want never configured", tc.name, *got.Software.LOD)
+		case tc.want != nil && got.Software.LOD == nil:
+			t.Errorf("%s: got never configured, want %d", tc.name, *tc.want)
+		case tc.want != nil && *got.Software.LOD != *tc.want:
+			t.Errorf("%s: got %d, want %d", tc.name, *got.Software.LOD, *tc.want)
+		}
+	}
+}
+
+// TestOldConfigWithoutLOD is the upgrade-migration half for lift-off
+// distance: configs and presets saved before the lod field existed must
+// load with the preference nil ("never configured"), so a daemon update
+// never silently writes a lift-off distance the user never chose. Saving
+// such a config must not fabricate the key either (omitempty), and a
+// preset that does carry an LOD must round-trip it.
+func TestOldConfigWithoutLOD(t *testing.T) {
+	dir := useTempDir(t)
+	old := []byte(`{
+		"version": 1,
+		"mode": 2,
+		"software": {"dpiX": 800, "dpiY": 600, "rateHz": 1000},
+		"softwareProfiles": [
+			{"name": "old preset", "software": {"dpiX": 1600, "dpiY": 1200, "rateHz": 1000}}
+		],
+		"activeSoftware": 0
+	}`)
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("old config must still load: %v", err)
+	}
+	if got.Software.LOD != nil {
+		t.Errorf("old config without lod loaded %d, want never configured", *got.Software.LOD)
+	}
+	if len(got.SoftwareProfiles) != 1 || got.SoftwareProfiles[0].Software.LOD != nil {
+		t.Errorf("old preset must load without an LOD: %+v", got.SoftwareProfiles)
+	}
+
+	// Re-saving must not fabricate the key while the preference stays nil.
+	if err := SaveConfig(got); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"lod"`) {
+		t.Errorf("re-saving a never-configured LOD wrote a lod key: %s", data)
+	}
+
+	// A preset that carries an LOD round-trips it unchanged.
+	lod := 2
+	got.SoftwareProfiles[0].Software.LOD = &lod
+	if err := SaveConfig(got); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := LoadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.SoftwareProfiles) != 1 || reloaded.SoftwareProfiles[0].Software.LOD == nil ||
+		*reloaded.SoftwareProfiles[0].Software.LOD != lod {
+		t.Errorf("preset LOD did not round-trip: %+v", reloaded.SoftwareProfiles)
+	}
+}
+
 // TestActiveSoftwareNormalization pins the persistence semantics the daemon
 // relies on: it assigns 0-based profile indices with -1 for "none", so a
 // saved index of 0 must survive as "profile 0 active" — only stale or

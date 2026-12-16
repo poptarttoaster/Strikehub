@@ -32,6 +32,9 @@ type fakeVerifyDevice struct {
 	sectorErr  error
 	surface    int
 	surfaceErr error
+	lod        int
+	lodCap     bool
+	lodErr     error
 }
 
 func (f fakeVerifyDevice) OnboardMode() (byte, error) { return f.mode, f.modeErr }
@@ -44,6 +47,7 @@ func (f fakeVerifyDevice) AnalogConfig(b int) (hidpp.AnalogConfig, error) {
 }
 func (f fakeVerifyDevice) CurrentProfileSector() (int, error) { return f.sector, f.sectorErr }
 func (f fakeVerifyDevice) GamingSurface() (int, error)        { return f.surface, f.surfaceErr }
+func (f fakeVerifyDevice) LODStatus() (bool, int, error)      { return f.lodCap, f.lod, f.lodErr }
 
 // matchingSoftware returns the desired settings the fake below reports, so
 // a fully-matching verdict is the baseline every failure test deviates from.

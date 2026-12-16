@@ -541,6 +541,170 @@ func (d *Device) WriteProfileResolution(sector, x, y int) error {
 	})
 }
 
+// The Superstrike extended-DPI onboard layout stores five DPI-stage records
+// of five bytes each starting at byte 3 — [LOD, Xlo, Xhi, Ylo, Yhi] —
+// resolved unambiguously by the factory and "save DPI" captures (og.md) and
+// confirmed by the live sector capture of 2026-12-15 (all five sectors
+// CRC-valid, records at bytes 3, 8, 13, 18, 23). The stage the editor
+// addresses — the one DecodeProfile exposes as DPIX/DPIY (the LE16 words at
+// bytes 9..10 / 11..12) and WriteProfileResolution patches — is record 1, so
+// its LOD byte is raw[8].
+const (
+	lodRecordBytes = 5 // one [LOD, Xlo, Xhi, Ylo, Yhi] record
+	lodRecordFirst = 3 // byte offset of record 0
+	lodRecordCount = 5 // DPI stages per profile sector
+)
+
+// lodStageWord reads one little-endian DPI word of stage record i's X or Y
+// axis (axisOff is the record-relative offset of the word's low byte).
+func lodStageWord(raw []byte, i, axisOff int) int {
+	off := lodRecordFirst + i*lodRecordBytes + axisOff
+	return int(raw[off]) | int(raw[off+1])<<8
+}
+
+// lodLayoutEvidence verifies the extended-DPI record layout over a sector
+// payload: the sector holds all five records (bytes 3..27), every record's
+// LOD byte is a known value (0x00 = no LOD set — observed on the unused
+// first record of the live capture — or 0x01..0x03 = Low/Medium/High), and
+// every record's X and Y word is either a plausible DPI (100..MaxDPI) or a
+// disabled marker (>MaxDPI; og.md: a DPI word above the sensor maximum,
+// normally 0xFFFF, marks an unused stage — LOD is not an enable flag). A
+// sector that does not exhibit the layout returns the exact missing
+// evidence; callers refuse to act on it rather than guess.
+func lodLayoutEvidence(raw []byte) error {
+	if len(raw) < lodRecordFirst+lodRecordCount*lodRecordBytes {
+		return fmt.Errorf("sector is %d bytes — too small for the five %d-byte DPI stage records starting at byte 3; the extended-DPI layout is not established", len(raw), lodRecordBytes)
+	}
+	for i := 0; i < lodRecordCount; i++ {
+		base := lodRecordFirst + i*lodRecordBytes
+		if l := raw[base]; l > 3 {
+			return fmt.Errorf("stage %d LOD byte is 0x%02X, outside the known values 0x00..0x03 (0 = no LOD set, 1 = Low, 2 = Medium, 3 = High); the extended-DPI layout [LOD,Xlo,Xhi,Ylo,Yhi] is not established for this sector", i, l)
+		}
+		for _, ax := range []struct {
+			name string
+			off  int
+		}{{"X", 1}, {"Y", 3}} {
+			w := lodStageWord(raw, i, ax.off)
+			if w <= MaxDPI && w < 100 {
+				return fmt.Errorf("stage %d %s word is %d, neither a plausible DPI (100..%d) nor a disabled marker (>%d); the stage mapping is ambiguous", i, ax.name, w, MaxDPI, MaxDPI)
+			}
+		}
+	}
+	return nil
+}
+
+// ProfileStageLOD reports the lift-off distance stored for record 1 — the
+// stage the DPI editor addresses — when the sector exhibits the established
+// extended-DPI layout evidence. ok is false when the layout is not
+// established or the stage carries no LOD (byte 0x00): callers then have no
+// value to show. Display-only — the gated write path is WriteProfileLOD,
+// which additionally demands that record 1 is an enabled stage before
+// touching flash.
+func ProfileStageLOD(raw []byte) (lod int, ok bool) {
+	if lodLayoutEvidence(raw) != nil {
+		return 0, false
+	}
+	l := raw[lodRecordFirst+1*lodRecordBytes]
+	if l < LODLow || l > LODHigh {
+		return 0, false
+	}
+	return int(l), true
+}
+
+// lodPatchSector verifies the extended-DPI layout and stage mapping over a
+// sector payload and returns the patched copy — record 1's LOD byte set to
+// lod — or the exact missing evidence. Beyond the layout evidence (see
+// lodLayoutEvidence) it checks that record 1 — the stage the DPI editor
+// addresses — is an enabled stage, and that its X/Y agree with the sector's
+// own decoded profile: the contract tying the extended record layout to the
+// decoded view (a regression guard if either decoding ever drifts).
+func lodPatchSector(raw []byte, lod int) ([]byte, error) {
+	if err := lodLayoutEvidence(raw); err != nil {
+		return nil, fmt.Errorf("%w; zero writes performed", err)
+	}
+	x1, y1 := lodStageWord(raw, 1, 1), lodStageWord(raw, 1, 3)
+	if x1 > MaxDPI || y1 > MaxDPI || x1 < 100 || y1 < 100 {
+		return nil, fmt.Errorf("stage 1 — the stage the DPI editor addresses — is not an enabled DPI stage (X=%d, Y=%d); the lift-off-distance target cannot be established, zero writes performed", x1, y1)
+	}
+	dec := DecodeProfile(0, raw)
+	if dec.DPIX != x1 || dec.DPIY != y1 {
+		return nil, fmt.Errorf("stage 1 X/Y (%d/%d) disagrees with the decoded profile (%d/%d); the stage mapping is not established, zero writes performed", x1, y1, dec.DPIX, dec.DPIY)
+	}
+	cp := append([]byte(nil), raw...)
+	cp[lodRecordFirst+1*lodRecordBytes] = byte(lod)
+	return cp, nil
+}
+
+// WriteProfileLOD sets the lift-off distance of the profile's edited DPI
+// stage (record 1 — the stage WriteProfileResolution addresses; its LOD byte
+// is raw[8]). The write is gated on layout and stage-mapping evidence (see
+// lodPatchSector): without it the sector is refused with the exact missing
+// evidence and zero writes are performed. On success only record 1's LOD
+// byte changes; writeSector recomputes the trailing CRC-16 and verifies by
+// full read-back, so every other byte is preserved. An unchanged LOD skips
+// the flash write (onboard memory has finite wear cycles), matching
+// patchProfileSector.
+//
+// Recovery: the original sector is held as a recoverable copy before the
+// overwrite. If the write or its verification fails, the copy is written
+// back so the profile returns to its pre-edit state, and the error says
+// precisely whether that recovery succeeded. A factory ROM sector whose
+// stored tail is 0xFFFF rather than a CCITT CRC is tolerated per og.md
+// ("must not be rejected solely for that reason") — but only that exact
+// tail, and only with the layout gate still passing; every other CRC
+// mismatch is corruption and is refused.
+func (d *Device) WriteProfileLOD(sector int, lod int) error {
+	if lod < LODLow || lod > LODHigh {
+		return fmt.Errorf("lift-off distance must be %d (Low), %d (Medium) or %d (High)", LODLow, LODMedium, LODHigh)
+	}
+	idx, err := d.onboardIndex()
+	if err != nil {
+		return err
+	}
+	info, err := d.ProfileInfo()
+	if err != nil {
+		return err
+	}
+	if info.SectorSize < 64 {
+		return fmt.Errorf("implausible sector size %d (device busy?) — retry", info.SectorSize)
+	}
+	orig, err := d.readSectorChecked(idx, sector, info.SectorSize)
+	factoryTail := false
+	if err != nil {
+		r, rerr := d.readSector(idx, sector, info.SectorSize)
+		if rerr != nil {
+			return err
+		}
+		if len(r) < 2 || r[len(r)-2] != 0xFF || r[len(r)-1] != 0xFF {
+			return err // a genuine CRC mismatch: corruption, never patched
+		}
+		orig, factoryTail = r, true
+	}
+	cp, err := lodPatchSector(orig, lod)
+	if err != nil {
+		if factoryTail {
+			return fmt.Errorf("%w (sector carries the factory-ROM 0xFFFF tail; og.md tolerates it, but the layout evidence above is still required)", err)
+		}
+		return err
+	}
+	if bytes.Equal(cp, orig) {
+		return nil // already the requested LOD: skip the flash write (wear)
+	}
+	if err := d.writeSector(idx, sector, cp); err != nil {
+		// The overwrite failed or its verification did not confirm. The
+		// recoverable copy held before the overwrite is written back so
+		// the profile returns to its pre-edit state; the outcome is
+		// reported precisely. (A factory-tail sector recovers with a
+		// computed CRC tail — writeSector always recomputes — so the
+		// restored sector carries valid data under a fresh checksum.)
+		if rerr := d.writeSector(idx, sector, append([]byte(nil), orig...)); rerr != nil {
+			return fmt.Errorf("write lift-off distance: %v; recovery write of the original sector also failed (%v) — the sector may be inconsistent, restore it from a backup", err, rerr)
+		}
+		return fmt.Errorf("write lift-off distance: %v; original sector restored from the recoverable copy", err)
+	}
+	return nil
+}
+
 // SetProfileEnabled flips the enabled flag for the profile at the given 1-based
 // slot index in the RAM control sector (0x0000). The flag lives at byte
 // slot*4+2 of the 4-byte-per-slot header table; everything else is preserved
