@@ -221,3 +221,91 @@ func TestCollectorLiveView(t *testing.T) {
 		t.Errorf("live rate = %v, want <= ~1000", rateHz)
 	}
 }
+
+// TestCollectorLiveRateStableWhileWindowFills is the regression test for the
+// live-rate sawtooth: the in-progress window used to report its frame count
+// over the FULL window length, so the live figure ramped from ~0 to the true
+// rate as each 250 ms window filled and reset at every boundary. Sampling the
+// live view at several phases inside a window at 8 kHz must always report
+// the sustained rate, and a window observed for less than half its span must
+// not join the graph at all.
+func TestCollectorLiveRateStableWhileWindowFills(t *testing.T) {
+	c := newCollector()
+	step := 125 * time.Microsecond
+
+	// 900 ms saturated: window 3 is in progress with 150 ms observed.
+	feedStream(c, 7200, step)
+	graph, rateHz, _, _ := c.live()
+	if len(graph) != 4 {
+		t.Fatalf("live graph = %d windows, want 4", len(graph))
+	}
+	if rateHz < 7500 || rateHz > 8500 {
+		t.Errorf("live rate 150 ms into a window = %v Hz, want ~8000", rateHz)
+	}
+
+	// Advance to 25 ms into window 4: the fresh window is held back, the
+	// reported figure stays the closed window's. (Old code: 1 frame over
+	// 250 ms = 4 Hz, and a 4 Hz bar next to the 8000 Hz ones.)
+	for i := 7200; i < 8200; i++ {
+		feedMotionFrame(c, baseTs+int64(time.Duration(i)*step))
+	}
+	graph, rateHz, _, _ = c.live()
+	if len(graph) != 4 {
+		t.Errorf("live graph = %d windows, want 4 (fresh window held back)", len(graph))
+	}
+	if rateHz < 7500 || rateHz > 8500 {
+		t.Errorf("live rate at window start = %v Hz, want ~8000", rateHz)
+	}
+
+	// 124.9 ms into window 4: still held back (just under the half-span
+	// gate). Old code reported ~4000 Hz here.
+	for i := 8200; i < 9000; i++ {
+		feedMotionFrame(c, baseTs+int64(time.Duration(i)*step))
+	}
+	graph, rateHz, _, _ = c.live()
+	if len(graph) != 4 {
+		t.Errorf("live graph = %d windows, want 4", len(graph))
+	}
+	if rateHz < 7500 || rateHz > 8500 {
+		t.Errorf("live rate 124.9 ms into a window = %v Hz, want ~8000", rateHz)
+	}
+
+	// One frame past the half-span mark: window 4 joins, normalized by its
+	// observed span (1000 frames over 125 ms), so the rate stays 8000.
+	feedMotionFrame(c, baseTs+int64(time.Duration(9000)*step))
+	graph, rateHz, _, _ = c.live()
+	if len(graph) != 5 {
+		t.Fatalf("live graph = %d windows, want 5", len(graph))
+	}
+	if rateHz < 7500 || rateHz > 8500 {
+		t.Errorf("live rate at half-span gate = %v Hz, want ~8000", rateHz)
+	}
+}
+
+// TestCollectorGraphTrailingWindow covers the graph's right edge: the frames
+// past the last full window (the test's overshoot tail) must not draw as a
+// misleading sliver, while a trailing window observed for a meaningful span
+// must survive, normalized by its observed span rather than the full window.
+func TestCollectorGraphTrailingWindow(t *testing.T) {
+	c := newCollector()
+	feedStream(c, 2000, time.Millisecond)    // 2 s at 1 kHz: 8 windows
+	feedMotionFrame(c, baseTs+2_000_100_000) // one frame 0.1 ms past them
+	s := c.stats()
+	if len(s.Graph) != 8 {
+		t.Fatalf("graph windows = %d, want 8 (near-empty trailing window dropped)", len(s.Graph))
+	}
+	if s.Graph[7] < 900 || s.Graph[7] > 1100 {
+		t.Errorf("graph[7] = %v Hz, want ~1000", s.Graph[7])
+	}
+
+	// A stream that stops 9 ms into its last window: that window is held
+	// back instead of drawing a near-zero bar.
+	c2 := newCollector()
+	for i := 0; i < 1760; i++ {
+		feedMotionFrame(c2, baseTs+int64(time.Duration(i)*time.Millisecond))
+	}
+	s2 := c2.stats()
+	if len(s2.Graph) != 7 {
+		t.Errorf("graph windows = %d, want 7 (9 ms-observed trailing window dropped)", len(s2.Graph))
+	}
+}

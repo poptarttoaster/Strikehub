@@ -59,7 +59,7 @@ const (
 	pollStatusPeriod = 250 * time.Millisecond
 
 	// graphBarMax caps the bars the graph draws. The daemon emits one bar
-	// per 250 ms window, so a 10 s test produces at most 41; the pool has
+	// per 250 ms window, so a 10 s test produces at most 40; the pool has
 	// headroom and older windows are dropped if it is ever exceeded.
 	graphBarMax = 48
 )

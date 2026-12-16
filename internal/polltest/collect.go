@@ -130,20 +130,46 @@ func (c *collector) countAndFirst() (int, int64) {
 	return len(c.frames), c.firstTs
 }
 
+// windowRate reports the report rate of graph window i, or ok=false when the
+// window must not be reported yet. A window's rate is its frame count over
+// the span actually observed: the full window length once a later frame
+// closed it, otherwise the elapsed span of the in-progress window. A window
+// observed for less than half its span is held back: a freshly opened window
+// would otherwise report a fraction of the true rate while it fills (the
+// live rate sawtoothing from zero at every window boundary), and a nearly
+// empty trailing window — the frames past the test duration — would draw as
+// a misleading sliver.
+func (c *collector) windowRate(i int) (float64, bool) {
+	start := c.firstTs + int64(i)*int64(graphWindow)
+	cov := int64(graphWindow)
+	if i == len(c.wins)-1 {
+		cov = c.prevTs - start
+		if cov < int64(graphWindow)/2 {
+			return 0, false
+		}
+	}
+	return float64(c.wins[i]) * float64(time.Second) / float64(cov), true
+}
+
 // live returns the streaming view: elapsed-since-first-frame is derived by
 // the runner from wall time; here we expose the bounded graph and the rate of
-// the most recent window (the in-progress window counts its frames so far, so
-// the live figure is a lower bound right after a window opens).
+// the most recent reported window. The in-progress window joins the graph
+// once it has been observed for at least half its span (windowRate), so the
+// live figure tracks the sustained rate instead of ramping from zero as each
+// window fills.
 func (c *collector) live() (graph []float64, rateHz float64, gaps, drops int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	graph = make([]float64, len(c.wins))
-	sec := graphWindow.Seconds()
-	for i, n := range c.wins {
-		graph[i] = float64(n) / sec
-	}
-	if len(c.wins) > 0 {
-		rateHz = graph[len(c.wins)-1]
+	graph = make([]float64, 0, len(c.wins))
+	for i := range c.wins {
+		// Windows are ordered and only the in-progress one (last) can be
+		// held back, so the first miss ends the loop.
+		hz, ok := c.windowRate(i)
+		if !ok {
+			break
+		}
+		graph = append(graph, hz)
+		rateHz = hz
 	}
 	return graph, rateHz, c.gaps, c.drops
 }
@@ -157,10 +183,11 @@ func (c *collector) stats() Stats {
 	defer c.mu.Unlock()
 
 	s := Stats{Samples: len(c.frames), Gaps: c.gaps, Drops: c.drops}
-	sec := graphWindow.Seconds()
-	s.Graph = make([]float64, len(c.wins))
-	for i, n := range c.wins {
-		s.Graph[i] = float64(n) / sec
+	s.Graph = make([]float64, 0, len(c.wins))
+	for i := range c.wins {
+		if hz, ok := c.windowRate(i); ok {
+			s.Graph = append(s.Graph, hz)
+		}
 	}
 	if len(c.frames) < 2 {
 		return s

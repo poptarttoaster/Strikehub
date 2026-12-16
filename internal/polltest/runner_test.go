@@ -237,9 +237,11 @@ func TestRunner1000HzStream(t *testing.T) {
 	if st.Gaps != 0 || st.Drops != 0 {
 		t.Errorf("gaps/drops = %d/%d, want 0/0", st.Gaps, st.Drops)
 	}
-	// 10 s of frames spans windows 0..40 inclusive.
-	if len(st.Graph) != 41 {
-		t.Errorf("graph windows = %d, want 41", len(st.Graph))
+	// 10 s of frames spans the 40 full windows 0..39. The frame at exactly
+	// the 10 s mark opens window 40 observed for 0 ms: held back by the
+	// half-span gate rather than drawn as a 4 Hz sliver.
+	if len(st.Graph) != 40 {
+		t.Errorf("graph windows = %d, want 40", len(st.Graph))
 	}
 	waitFor(t, 5*time.Second, func() bool { return src.isClosed() })
 }

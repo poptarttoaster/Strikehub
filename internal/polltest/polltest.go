@@ -54,7 +54,7 @@ type Status struct {
 	State     string    `json:"state"`
 	Device    string    `json:"device"`
 	ElapsedMs int64     `json:"elapsedMs"` // ms since motion began
-	RateHz    float64   `json:"rateHz"`    // live rate of the most recent window
+	RateHz    float64   `json:"rateHz"`    // live rate of the most recent reported window (0 until one is reportable)
 	TypicalHz float64   `json:"typicalHz"`
 	MedianMs  float64   `json:"medianMs"`
 	Samples   int       `json:"samples"`
