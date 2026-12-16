@@ -43,6 +43,7 @@ type fakePollDaemon struct {
 	mu        sync.Mutex
 	calls     map[string]int
 	order     []string
+	bodies    map[string][]string // method → raw request bodies, in call order
 	responder func(method string, n int) (result any, errMsg string)
 	gates     map[string]chan struct{}
 	closed    map[string]bool
@@ -50,12 +51,13 @@ type fakePollDaemon struct {
 
 func (fd *fakePollDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	method := strings.TrimPrefix(r.URL.Path, "/")
-	_, _ = io.Copy(io.Discard, r.Body)
+	raw, _ := io.ReadAll(r.Body)
 
 	fd.mu.Lock()
 	fd.calls[method]++
 	n := fd.calls[method]
 	fd.order = append(fd.order, method)
+	fd.bodies[method] = append(fd.bodies[method], string(raw))
 	responder := fd.responder
 	gate := fd.gates[method]
 	fd.mu.Unlock()
@@ -103,6 +105,23 @@ func (fd *fakePollDaemon) count(method string) int {
 	return fd.calls[method]
 }
 
+// lastBody returns the most recent recorded request body for method,
+// parsed as JSON. It fails the test when no request was recorded.
+func (fd *fakePollDaemon) lastBody(t *testing.T, method string) map[string]any {
+	t.Helper()
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	bodies := fd.bodies[method]
+	if len(bodies) == 0 {
+		t.Fatalf("no %s request was recorded", method)
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(bodies[len(bodies)-1]), &m); err != nil {
+		t.Fatalf("bad %s request body %q: %v", method, bodies[len(bodies)-1], err)
+	}
+	return m
+}
+
 func newFakePollDaemon(t *testing.T) (*fakePollDaemon, *api.Client) {
 	t.Helper()
 	sock := filepath.Join(t.TempDir(), "strikehub.sock")
@@ -112,6 +131,7 @@ func newFakePollDaemon(t *testing.T) (*fakePollDaemon, *api.Client) {
 	}
 	fd := &fakePollDaemon{
 		calls:  map[string]int{},
+		bodies: map[string][]string{},
 		gates:  map[string]chan struct{}{},
 		closed: map[string]bool{},
 	}
@@ -147,7 +167,6 @@ func newPollTestApp(t *testing.T, client *api.Client) *App {
 		container.NewTabItemWithIcon("Dashboard", theme.HomeIcon(), a.buildDashboard()),
 		container.NewTabItemWithIcon("Profiles", theme.StorageIcon(), a.buildProfiles()),
 		container.NewTabItemWithIcon("Buttons", theme.GridIcon(), a.buildButtons()),
-		container.NewTabItemWithIcon("Haptics", theme.MediaPlayIcon(), a.buildHaptics()),
 		container.NewTabItemWithIcon("Gaming", theme.ComputerIcon(), a.buildGaming()),
 		container.NewTabItemWithIcon("Diagnostics", theme.InfoIcon(), a.buildDiagnostics()),
 		container.NewTabItemWithIcon("Settings", theme.SettingsIcon(), a.buildSettings()),

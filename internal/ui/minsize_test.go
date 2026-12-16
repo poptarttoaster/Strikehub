@@ -24,7 +24,6 @@ func TestContentMinSizes(t *testing.T) {
 		container.NewTabItemWithIcon("Dashboard", theme.HomeIcon(), a.buildDashboard()),
 		container.NewTabItemWithIcon("Profiles", theme.StorageIcon(), a.buildProfiles()),
 		container.NewTabItemWithIcon("Buttons", theme.GridIcon(), a.buildButtons()),
-		container.NewTabItemWithIcon("Haptics", theme.MediaPlayIcon(), a.buildHaptics()),
 		container.NewTabItemWithIcon("Gaming", theme.ComputerIcon(), a.buildGaming()),
 		container.NewTabItemWithIcon("Diagnostics", theme.InfoIcon(), a.buildDiagnostics()),
 		container.NewTabItemWithIcon("Settings", theme.SettingsIcon(), a.buildSettings()),
@@ -32,6 +31,11 @@ func TestContentMinSizes(t *testing.T) {
 	content := container.NewBorder(nil, a.buildBanner(), nil, nil, a.tabs)
 	for _, ti := range a.tabs.Items {
 		t.Logf("tab %-10s min=%v", ti.Text, ti.Content.MinSize())
+		// Scrollable tabs report a small min of their own; the real floor
+		// is the scrolled content's min size.
+		if sc, ok := ti.Content.(*container.Scroll); ok {
+			t.Logf("  scroll content min=%v", sc.Content.MinSize())
+		}
 	}
 	t.Logf("full   min=%v", content.MinSize())
 }

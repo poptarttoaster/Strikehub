@@ -13,10 +13,10 @@ import (
 )
 
 // TestHapticsModeViews is hermetic (no device, no window run): it drives
-// updateHaptics with synthetic snapshots and asserts the Haptics tab body
-// swaps between the slider cards in software mode and the onboard-mode
-// explanation in onboard mode (review #15), and that the footnote matches
-// the mode (review #14).
+// updateHaptics with synthetic snapshots and asserts the Gaming tab's
+// click-settings section swaps between the slider cards in software mode
+// and the onboard-mode explanation in onboard mode (review #15), and that
+// the footnote matches the mode (review #14).
 func TestHapticsModeViews(t *testing.T) {
 	a := &App{client: api.NewClient(""), done: make(chan struct{})}
 	a.fyneApp = test.NewApp()
@@ -27,7 +27,7 @@ func TestHapticsModeViews(t *testing.T) {
 		container.NewTabItemWithIcon("Dashboard", theme.HomeIcon(), a.buildDashboard()),
 		container.NewTabItemWithIcon("Profiles", theme.StorageIcon(), a.buildProfiles()),
 		container.NewTabItemWithIcon("Buttons", theme.GridIcon(), a.buildButtons()),
-		container.NewTabItemWithIcon("Haptics", theme.MediaPlayIcon(), a.buildHaptics()),
+		container.NewTabItemWithIcon("Gaming", theme.ComputerIcon(), a.buildGaming()),
 		container.NewTabItemWithIcon("Settings", theme.SettingsIcon(), a.buildSettings()),
 	)
 

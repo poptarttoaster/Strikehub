@@ -392,7 +392,6 @@ func Run() error {
 		container.NewTabItemWithIcon("Dashboard", theme.HomeIcon(), a.buildDashboard()),
 		container.NewTabItemWithIcon("Profiles", theme.StorageIcon(), a.buildProfiles()),
 		container.NewTabItemWithIcon("Buttons", theme.GridIcon(), a.buildButtons()),
-		container.NewTabItemWithIcon("Haptics", theme.MediaPlayIcon(), a.buildHaptics()),
 		container.NewTabItemWithIcon("Gaming", theme.ComputerIcon(), a.buildGaming()),
 		container.NewTabItemWithIcon("Diagnostics", theme.InfoIcon(), a.buildDiagnostics()),
 		container.NewTabItemWithIcon("Settings", theme.SettingsIcon(), a.buildSettings()),

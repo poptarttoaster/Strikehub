@@ -12,8 +12,8 @@ Design/reliability notes: `docs/reliability-pass.md`.
   the daemon's socket API.
 - `internal/hidpp` — HID++ wire layer (features, profiles, surface, …).
 - `internal/daemon` — apply engine, live setters, verification, snapshots.
-- `internal/ui` — Fyne tabs (Dashboard, Profiles, Buttons, Haptics,
-  Gaming, Settings).
+- `internal/ui` — Fyne tabs (Dashboard, Profiles, Buttons, Gaming,
+  Diagnostics, Settings).
 - `internal/store` — JSON config (`~/.config/strikehub/config.json`).
 - `cmd/baseline-probe`, `cmd/modeprobe`, `cmd/surfacetest` — read-only /
   interactive diagnostic harnesses used to verify wire formats against a

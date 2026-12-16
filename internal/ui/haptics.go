@@ -10,22 +10,24 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-// Haptics tab view states. In onboard mode the analog settings cannot reach
-// the mouse (review #15), so the sliders are replaced by an explanation
-// rather than offered as a no-op.
+// Click-settings view states (Gaming tab). In onboard mode the analog
+// settings cannot reach the mouse (review #15), so the sliders are replaced
+// by an explanation rather than offered as a no-op.
 const (
 	hapticsViewSoftware = iota // slider cards + capability footnote
 	hapticsViewOnboard         // explanation pointing at the mode selector
 )
 
-// buildHaptics is the analog-click editor: actuation point, rapid trigger and
-// click haptics for the left and right Superstrike buttons. The two buttons
-// sit side by side; each card stacks the three settings as parallel groups —
-// an uppercase caption with a large accent readout on the right, slider
-// body underneath — separated by thin rules. The whole body swaps between
-// the cards (software mode) and an explanation (onboard mode); fyne layouts
-// do not skip hidden widgets, so hiding would leave dead space.
-func (a *App) buildHaptics() fyne.CanvasObject {
+// buildClickSettings is the Click-settings section of the Gaming tab (the
+// former Haptics tab): actuation point, rapid trigger and click haptics for
+// the left and right Superstrike buttons. The two buttons sit side by side;
+// each card stacks the three settings as parallel groups — an uppercase
+// caption with a large accent readout on the right, slider body underneath —
+// separated by thin rules. The body swaps between the cards (software mode)
+// and an explanation (onboard mode); fyne layouts do not skip hidden
+// widgets, so hiding would leave dead space. The Gaming tab scrolls as a
+// whole, so this section is not itself scroll-wrapped.
+func (a *App) buildClickSettings() fyne.CanvasObject {
 	a.updaters = append(a.updaters, a.updateHaptics)
 
 	a.anaHint = wrapText(widget.NewLabel(""))
@@ -62,11 +64,19 @@ func (a *App) buildHaptics() fyne.CanvasObject {
 	a.hapBody = container.NewVBox(a.hapExplain) // placeholder; updateHaptics swaps
 	a.hapView = hapticsViewOnboard
 
-	return container.NewVScroll(container.NewPadded(container.NewVBox(
+	// Bare section heading (panel-title style, no card surface): the two
+	// click cards below are themselves panels, so a wrapping card would
+	// nest cards inside cards.
+	heading := canvas.NewText(strings.ToUpper("Click settings"), rgb(textMuted))
+	heading.TextSize = 11
+	heading.TextStyle = fyne.TextStyle{Bold: true}
+	return container.NewVBox(
+		heading,
+		layoutGap(6),
 		a.anaHint,
 		layoutGap(10),
 		a.hapBody,
-	)))
+	)
 }
 
 func (a *App) buildAnalogCtrls(side int) *analogCtrls {

@@ -11,11 +11,15 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-// The Gaming tab holds the two host-mode gaming features verified on this
-// device: the gaming-surface mode (ModeStatus 0x8090) and the host bunny-hop
-// scroll-wheel filter (0x80E0). Both are software-mode settings — in onboard
-// mode the daemon refuses the write (the modes are host features with no
-// verified onboard encoding), so the hints point at the mode selector.
+// The Gaming tab merges the former Haptics tab with the two host-mode
+// gaming features verified on this device: the click-settings cards
+// (analog buttons, feature 0x1B0C), the scroll-wheel bunny-hop filter
+// (0x80E0) and the gaming-surface mode (ModeStatus 0x8090). It is one
+// scrollable tab ordered Click settings → Scroll wheel (BHOP) → Sensor
+// (gaming surface mode). The bunny hop and surface settings are
+// software-mode features — in onboard mode the daemon refuses the write
+// (host features with no verified onboard encoding), so the hints point at
+// the mode selector.
 //
 // The surface selector shows the configured mode when StrikeHub has one,
 // falling back to the mode the device reports; the bunny-hop field is a
@@ -30,26 +34,10 @@ var surfaceModeNames = []string{"Auto", "On", "Off"}
 func (a *App) buildGaming() fyne.CanvasObject {
 	a.updaters = append(a.updaters, a.updateGaming)
 
-	// --- gaming surface ---
-	a.surfaceSel = widget.NewSelect(surfaceModeNames, func(sel string) {
-		if a.syncingActive() {
-			return
-		}
-		a.userTouch()
-		i := a.surfaceSel.SelectedIndex()
-		if i < 0 {
-			return
-		}
-		a.mutate("SetGamingSurface", map[string]any{"mode": i})
-	})
-	a.surfaceHint = wrapText(widget.NewLabel("Loading…"))
-	a.surfaceHint.TextStyle = fyne.TextStyle{Italic: true}
-	surfaceCard := panel("Gaming surface", "", container.NewVBox(
-		container.NewBorder(nil, nil, widget.NewLabel("Mode"), nil, a.surfaceSel),
-		a.surfaceHint,
-	))
+	// --- click settings (the former Haptics tab) ---
+	clickSettings := a.buildClickSettings()
 
-	// --- bunny hop ---
+	// --- scroll wheel (bunny hop) ---
 	a.bhopEntry = widget.NewEntry()
 	a.bhopEntry.SetPlaceHolder(fmt.Sprintf("0 or %d–%d", bhopMinMs, bhopMaxMs))
 	a.bhopEntry.Validator = func(text string) error {
@@ -89,15 +77,36 @@ func (a *App) buildGaming() fyne.CanvasObject {
 	a.bhopDeb = newDebouncer(debounceDelay)
 	a.bhopHint = wrapText(widget.NewLabel("Loading…"))
 	a.bhopHint.TextStyle = fyne.TextStyle{Italic: true}
-	bhopCard := panel("Bunny hop (bhop)", "", container.NewVBox(
+	bhopCard := panel("Scroll wheel — bunny hop", "", container.NewVBox(
 		container.NewBorder(nil, nil, widget.NewLabel("Window"), nil, a.bhopEntry),
 		a.bhopHint,
 	))
 
+	// --- sensor (gaming surface) ---
+	a.surfaceSel = widget.NewSelect(surfaceModeNames, func(sel string) {
+		if a.syncingActive() {
+			return
+		}
+		a.userTouch()
+		i := a.surfaceSel.SelectedIndex()
+		if i < 0 {
+			return
+		}
+		a.mutate("SetGamingSurface", map[string]any{"mode": i})
+	})
+	a.surfaceHint = wrapText(widget.NewLabel("Loading…"))
+	a.surfaceHint.TextStyle = fyne.TextStyle{Italic: true}
+	surfaceCard := panel("Sensor — gaming surface mode", "", container.NewVBox(
+		container.NewBorder(nil, nil, widget.NewLabel("Mode"), nil, a.surfaceSel),
+		a.surfaceHint,
+	))
+
 	return container.NewVScroll(container.NewPadded(container.NewVBox(
-		surfaceCard,
-		layoutGap(10),
+		clickSettings,
+		layoutGap(14),
 		bhopCard,
+		layoutGap(10),
+		surfaceCard,
 	)))
 }
 

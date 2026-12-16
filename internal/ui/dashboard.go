@@ -283,13 +283,13 @@ func (a *App) buildIllustration() fyne.CanvasObject {
 
 // focus helpers invoked by the illustration hotspots.
 func (a *App) focusAnalog(side int) {
-	a.tabs.SelectIndex(3) // Haptics
+	a.tabs.SelectIndex(3) // Gaming
 	name := "LEFT CLICK"
 	if side == 1 {
 		name = "RIGHT CLICK"
 	}
 	if a.hapView == hapticsViewOnboard {
-		a.anaHint.SetText("Onboard mode — actuation, rapid trigger and haptics are adjusted in Software mode (Dashboard mode selector); see the Haptics tab.")
+		a.anaHint.SetText("Onboard mode — actuation, rapid trigger and haptics are adjusted in Software mode (Dashboard mode selector); see the Gaming tab.")
 	} else {
 		a.anaHint.SetText("Adjusting " + name + " — actuation, rapid trigger and haptics below.")
 	}
