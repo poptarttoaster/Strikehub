@@ -1787,6 +1787,70 @@ the mouse attached. The live daemon was not restarted for this change.
 
 ---
 
+### M-transient-lookup-errors. Feature lookups conflated transient failures with genuine absence — FIXED
+
+**Status: confirmed at `e043607`, unchanged through fixes 1–2.** The feature
+resolution helpers treated any `FeatureIndex` lookup failure — timeout,
+device busy (`0x08`), short read — as "the device lacks this feature":
+`onboardIndex` (internal/hidpp/onboard.go) and `analogIndex`
+(internal/hidpp/analog.go) wrapped it in `ErrUnsupported`,
+`dpiFeature` (internal/hidpp/device.go) silently fell through from a failed
+extended (0x2202) lookup to the classic 0x2201 probe and finally reported
+"no adjustable-DPI feature", `ReportRate`/`SetReportRate` did the same for
+0x8061/0x8060, and `DeviceName` dressed a lookup failure up as
+"DeviceNameType unavailable". Because the daemon's verification buckets
+`ErrUnsupported` as non-blocking Unsupported, a transient lookup failure
+marked a present, working feature as missing instead of leaving it
+unconfirmed.
+
+**Fix.** Lookup failures now propagate as-is; `ErrUnsupported` ("genuinely
+absent") is returned only when the lookup succeeds and reports index 0. For
+DPI and report rate the classic fallback is tried only when the extended
+lookup genuinely reported absence (index 0, no error) — a transient extended
+failure propagates immediately without probing classic. `DeviceName`
+propagates the raw lookup error instead of the misleading "unavailable"
+message; callers that swallow the error fall back the same way, so only the
+diagnostics change. Happy-path wire bytes are unchanged: same function
+codes, parameters and sequences as before; the only behavioral change is
+suppressing the fallback lookup when the extended lookup fails transiently.
+Audit of the remaining verification getters: `OnboardMode`, `AnalogCaps`,
+`DPI`/`CurrentDPI`/`CurrentDPIXY`/`SetDPI`, `ReportRate`/`SetReportRate` and
+`CurrentProfileSector` all resolve through the fixed lookup sites; the
+daemon's `addReadProblem` (internal/daemon/ops.go) already buckets
+`ErrUnsupported` → Unsupported (non-blocking) and everything else →
+Unreadable (blocking), so the hidpp-side fix suffices — no daemon change.
+`Battery`, `Has` and `EnumerateFeatures` were audited too: their callers
+already swallow or surface the error verbatim, no conflation.
+
+**Test result.** Hermetic only (socketpair fake device; no hardware): new
+`internal/hidpp/lookup_test.go` scripts the IRoot `getFeature` lookup —
+served index, busy error `0x08`, or no reply (caller timeout) — and records
+the exact lookup and wire sequences. Coverage: onboard and analog transient
+timeout and busy surface as `ErrTimeout`/`*HIDPPError{Code: 0x08}`, never
+`ErrUnsupported`, while genuine absence wraps `ErrUnsupported`; a DPI
+extended-lookup timeout propagates and the classic fallback is not tried
+(lookup order asserted `[0x2202]`); extended-absent plus classic timeout
+propagates (sequence `[0x2202 0x2201]`); every DPI caller propagates the
+transient error; both features absent → `ErrUnsupported`; the classic
+fallback is still reached on genuine absence with the classic wire sequence
+unchanged (list fn 1, get fn 2, sensor byte 0); the extended happy path is
+unchanged (extended lookup only, list paging fn 2, get fn 5); the
+report-rate transient/busy/absence contract holds for both getter and
+setter (each stays on the extended lookup only after a transient failure,
+classic absence wraps `ErrUnsupported`), with the extended happy-path wire
+sequence unchanged (list fn 1 mask, get fn 2 with the inferred connection
+byte); `DeviceName` lookup timeout surfaces as `ErrTimeout`, not
+"unavailable". `gofmt` clean on the touched files; `git diff --check`,
+`go build ./...`, `go vet ./...`, `go test -count=1 ./...` and
+`go test -race -count=1 ./...` green.
+
+**Remaining limitation.** No physical-device claims — lookup behavior is
+verified against fake socketpair devices, never against the live mouse.
+The live daemon was not restarted for this change, and the polling rate
+stays at the user's 1 kHz setting.
+
+---
+
 ## Physical pass log (2026-12-15, user-assisted)
 
 Results observed on the live device (wireless `046d:40bd` over receiver

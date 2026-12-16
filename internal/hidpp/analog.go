@@ -44,9 +44,17 @@ type AnalogConfig struct {
 // It must be written back unchanged or the device rejects the set call.
 func (c AnalogConfig) RtFlag() byte { return c.rtFlag }
 
+// analogIndex resolves the ANALOG_BUTTONS (0x1B0C) feature index. A lookup
+// failure is transient, not absence: it propagates as-is so callers leave
+// the affected setting unconfirmed rather than claiming the feature is
+// missing (review M-transient-lookup-errors). Only a successful lookup
+// reporting index 0 is genuine absence, wrapped in ErrUnsupported.
 func (d *Device) analogIndex() (byte, error) {
 	f, err := d.FeatureIndex(FeatAnalogButtons)
-	if err != nil || f.Index == 0 {
+	if err != nil {
+		return 0, err
+	}
+	if f.Index == 0 {
 		return 0, fmt.Errorf("ANALOG_BUTTONS (0x1B0C) unavailable on this device: %w", ErrUnsupported)
 	}
 	return f.Index, nil

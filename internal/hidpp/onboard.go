@@ -32,9 +32,18 @@ func OnboardModeName(mode byte) string {
 	}
 }
 
+// onboardIndex resolves the OnboardProfiles (0x8100) feature index. A lookup
+// failure — timeout, busy, short read — is a transient read problem, not
+// absence: it is returned as-is so callers leave the affected setting
+// unconfirmed instead of claiming the device lacks the feature (review
+// M-transient-lookup-errors). Only a successful lookup reporting index 0
+// means the feature is genuinely absent, and that wraps ErrUnsupported.
 func (d *Device) onboardIndex() (byte, error) {
 	f, err := d.FeatureIndex(FeatOnboardProfile)
-	if err != nil || f.Index == 0 {
+	if err != nil {
+		return 0, err
+	}
+	if f.Index == 0 {
 		return 0, fmt.Errorf("OnboardProfiles (0x8100) unavailable: %w", ErrUnsupported)
 	}
 	return f.Index, nil

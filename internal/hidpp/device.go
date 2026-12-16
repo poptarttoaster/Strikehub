@@ -127,7 +127,14 @@ func parseHidID(id string) (bus, vid, pid uint16, ok bool) {
 // assembling it across however many 16-byte chunks the device reports.
 func (d *Device) DeviceName() (string, error) {
 	f, err := d.FeatureIndex(FeatDeviceName)
-	if err != nil || f.Index == 0 {
+	if err != nil {
+		// A failed lookup is transient, not absence: propagate it as-is
+		// instead of dressing it up as "unavailable" (review
+		// M-transient-lookup-errors). Callers that swallow the error see
+		// the same no-name fallback either way; diagnostics no longer lie.
+		return "", err
+	}
+	if f.Index == 0 {
 		return "", fmt.Errorf("DeviceNameType unavailable")
 	}
 	lenResp, err := d.Call(f.Index, 0x00) // getDeviceNameCount
@@ -214,15 +221,30 @@ type DPIInfo struct {
 
 // dpiFeature resolves the device's DPI feature, preferring the extended
 // variant (0x2202) used by current mice like the Superstrike, then falling
-// back to the classic 0x2201. ext reports which one was found.
-func (d *Device) dpiFeature() (idx byte, ext bool) {
-	if f, err := d.FeatureIndex(FeatExtAdjDPI); err == nil && f.Index != 0 {
-		return f.Index, true
+// back to the classic 0x2201. ext reports which one was found. A lookup
+// error — timeout, busy, short read — is returned as-is: a failed lookup
+// says nothing about whether the feature exists, so it must never be
+// dressed up as absence (review M-transient-lookup-errors). The classic
+// fallback is tried only when the extended lookup succeeded and reported
+// index 0; if the classic lookup then fails, that failure propagates too.
+// Only when both lookups succeed and both report index 0 does the device
+// genuinely lack an adjustable-DPI feature, and that wraps ErrUnsupported.
+func (d *Device) dpiFeature() (idx byte, ext bool, err error) {
+	f, err := d.FeatureIndex(FeatExtAdjDPI)
+	if err != nil {
+		return 0, false, err
 	}
-	if f, err := d.FeatureIndex(FeatAdjustableDPI); err == nil && f.Index != 0 {
-		return f.Index, false
+	if f.Index != 0 {
+		return f.Index, true, nil
 	}
-	return 0, false
+	f, err = d.FeatureIndex(FeatAdjustableDPI)
+	if err != nil {
+		return 0, false, err
+	}
+	if f.Index != 0 {
+		return f.Index, false, nil
+	}
+	return 0, false, fmt.Errorf("no adjustable-DPI feature: %w", ErrUnsupported)
 }
 
 func be16(b []byte) int {
@@ -291,9 +313,9 @@ func (d *Device) readDpiList(idx byte, ext bool) (min, max, step int) {
 // the extended (0x2202: list=fn2, get=fn5) and classic (0x2201: list=fn1,
 // get=fn2) features; in both, the current DPI is a big-endian word at offset 1.
 func (d *Device) DPI() (DPIInfo, error) {
-	idx, ext := d.dpiFeature()
-	if idx == 0 {
-		return DPIInfo{}, fmt.Errorf("no adjustable-DPI feature: %w", ErrUnsupported)
+	idx, ext, err := d.dpiFeature()
+	if err != nil {
+		return DPIInfo{}, err
 	}
 	var info DPIInfo
 	getFn := byte(0x02)
@@ -327,9 +349,9 @@ func (d *Device) DPI() (DPIInfo, error) {
 // CurrentDPI reads only sensor 0's current DPI (a single call, no list paging)
 // — cheap enough for the periodic dashboard refresh.
 func (d *Device) CurrentDPI() (int, error) {
-	idx, ext := d.dpiFeature()
-	if idx == 0 {
-		return 0, fmt.Errorf("no adjustable-DPI feature: %w", ErrUnsupported)
+	idx, ext, err := d.dpiFeature()
+	if err != nil {
+		return 0, err
 	}
 	getFn := byte(0x02)
 	if ext {
@@ -355,9 +377,9 @@ func (d *Device) CurrentDPI() (int, error) {
 // is 0. Verification compares Y only where the protocol exposes it (review
 // M2); the X word and its zero-fallback follow CurrentDPI exactly.
 func (d *Device) CurrentDPIXY() (x int, y int, hasY bool, err error) {
-	idx, ext := d.dpiFeature()
-	if idx == 0 {
-		return 0, 0, false, fmt.Errorf("no adjustable-DPI feature: %w", ErrUnsupported)
+	idx, ext, derr := d.dpiFeature()
+	if derr != nil {
+		return 0, 0, false, derr
 	}
 	getFn := byte(0x02)
 	if ext {
@@ -411,9 +433,9 @@ func (d *Device) sensorCaps(idx byte) (dpiY, lod bool, err error) {
 // a readback that fails after the ack is treated as applied (the link may
 // briefly resynchronise). The classic feature (0x2201) set is fn3 with X only.
 func (d *Device) SetDPI(x, y int) error {
-	idx, ext := d.dpiFeature()
-	if idx == 0 {
-		return fmt.Errorf("no adjustable-DPI feature: %w", ErrUnsupported)
+	idx, ext, err := d.dpiFeature()
+	if err != nil {
+		return err
 	}
 	if !ext {
 		_, err := d.Call(idx, 0x03, 0x00, byte(x>>8), byte(x&0xFF))
@@ -488,9 +510,18 @@ func rateConnType(mask byte) byte {
 
 // ReportRate reads the current polling rate in Hz, preferring the extended
 // feature 0x8061 (list=fn1, get=fn2 with connection type) and falling back to
-// the classic 0x8060 (list=fn0 mask, get=fn1 value).
+// the classic 0x8060 (list=fn0 mask, get=fn1 value). A failed feature lookup
+// is transient, not absence: it propagates as-is so the rate stays
+// unconfirmed instead of being reported unsupported (review
+// M-transient-lookup-errors). The classic fallback is tried only when the
+// extended lookup succeeded and reported index 0; ErrUnsupported is returned
+// only when both lookups succeed and both report absence.
 func (d *Device) ReportRate() (current int, supported []int, err error) {
-	if f, e := d.FeatureIndex(FeatExtReportRate); e == nil && f.Index != 0 {
+	f, e := d.FeatureIndex(FeatExtReportRate)
+	if e != nil {
+		return 0, nil, e
+	}
+	if f.Index != 0 {
 		var mask byte
 		if list, e := d.Call(f.Index, 0x01); e == nil && len(list) >= 2 {
 			// The rate bits live in response byte 1; byte 0 is not a rate byte.
@@ -512,7 +543,10 @@ func (d *Device) ReportRate() (current int, supported []int, err error) {
 	}
 
 	f, ferr := d.FeatureIndex(FeatReportRate)
-	if ferr != nil || f.Index == 0 {
+	if ferr != nil {
+		return 0, nil, ferr
+	}
+	if f.Index == 0 {
 		return 0, nil, fmt.Errorf("no report-rate feature: %w", ErrUnsupported)
 	}
 	if list, e := d.Call(f.Index, 0x00); e == nil && len(list) >= 1 {
@@ -543,7 +577,14 @@ func (d *Device) ReportRate() (current int, supported []int, err error) {
 // back with the matching connection type; rates the current connection does
 // not list (USB-wired caps at 1000 Hz) are refused before anything is sent.
 func (d *Device) SetReportRate(hz int) error {
-	if f, e := d.FeatureIndex(FeatExtReportRate); e == nil && f.Index != 0 {
+	f, e := d.FeatureIndex(FeatExtReportRate)
+	if e != nil {
+		// Transient lookup failure: nothing was written, and the rate is
+		// left unconfirmed — never reported as an absent feature (review
+		// M-transient-lookup-errors).
+		return e
+	}
+	if f.Index != 0 {
 		idx := -1
 		for i, h := range extRateHz {
 			if h == hz {
@@ -582,8 +623,11 @@ func (d *Device) SetReportRate(hz int) error {
 		return fmt.Errorf("report rate %dHz not applied", hz)
 	}
 	f, err := d.FeatureIndex(FeatReportRate)
-	if err != nil || f.Index == 0 {
-		return fmt.Errorf("no report-rate feature")
+	if err != nil {
+		return err
+	}
+	if f.Index == 0 {
+		return fmt.Errorf("no report-rate feature: %w", ErrUnsupported)
 	}
 	for _, rv := range legacyRateValues {
 		if rv.Hz == hz {
