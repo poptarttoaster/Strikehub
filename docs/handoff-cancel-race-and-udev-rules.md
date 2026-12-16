@@ -404,11 +404,18 @@ go test -count=1 -v ./internal/ui/ \
   stamps each binary with the revision it was built from (`buildvcs`), so the
   file hashes track the exact commit.
 - The running installation was **not** disturbed for this handoff: the daemon
-  service and the GUI keep their previous binaries / inodes (no restart, no
-  rebuild of the live `bin/`). The packaged binaries are review artifacts
-  only.
+  service and the GUI keep their previous binaries / inodes (no restart). The
+  on-disk `bin/` was rebuilt at this commit for the package, but that replaced
+  the files on disk only — the running processes were left on their existing
+  inodes. The packaged binaries are review artifacts only.
 - Package contents: the full working tree including `.git` (complete commit
   history), the built binaries in `bin/`, and this document at
   `docs/handoff-cancel-race-and-udev-rules.md`.
-- Committed locally; **not** pushed to `origin/main`, **not** deployed. Push
-  on request after sign-off.
+- **Pushed and CI-green (2026-12-16, user-approved).** After sign-off the user
+  approved the push; `main` advanced on `origin` as a fast-forward
+  `c3edc25..fec110a` — **4 commits** (`b0ec796`, `332749a`, `aafa7e2`,
+  `fec110a`). The CI workflow ran on that exact commit and completed **green**
+  end to end — run `49913368016` (build, vet, test, race) on `ubuntu-latest`
+  in ~1.5 min. The live daemon / GUI were **not** restarted for this; the
+  on-disk `bin/` was rebuilt at `fec110a` for the package above, with no
+  service restart or device interaction following.
