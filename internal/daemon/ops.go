@@ -50,6 +50,12 @@ type LiveView struct {
 	DPI           int   `json:"dpi"`
 	RateHz        int   `json:"rateHz"`
 	RateSupported []int `json:"rateSupported"`
+	// Surface is the gaming-surface mode the device reports (0 = Auto,
+	// 1 = On, 2 = Off); omitted when the read failed or the feature is
+	// absent. Polled with the other live fields — the mode can change
+	// outside StrikeHub (e.g. G HUB) — and refreshed right after a
+	// verified write. Bunny hop has no getter and is not shown here.
+	Surface *int `json:"surface,omitempty"`
 }
 
 // AnalogSetView is one button's analog settings in logical units.
@@ -138,7 +144,12 @@ func (d *Daemon) Snapshot() Snapshot {
 		})
 	}
 	if d.connected {
-		s.Live = &LiveView{DPI: d.liveDPI, RateHz: d.liveRate, RateSupported: d.rateSupport}
+		lv := &LiveView{DPI: d.liveDPI, RateHz: d.liveRate, RateSupported: d.rateSupport}
+		if d.surfaceOK {
+			sv := d.liveSurface
+			lv.Surface = &sv
+		}
+		s.Live = lv
 	}
 	if d.capsOK || d.analogOK[0] || d.analogOK[1] {
 		av := &AnalogView{}
@@ -182,6 +193,8 @@ type devState struct {
 	dpi           hidpp.DPIInfo
 	rate          int
 	rateSupported []int
+	surface       int
+	surfaceOK     bool
 	profiles      []hidpp.Profile
 	pinfo         hidpp.ProfileInfo
 	activeSector  int
@@ -250,6 +263,14 @@ func (d *Daemon) readState(dev *hidpp.Device) (devState, []string) {
 		st.rate, st.rateSupported = cur, sup
 	} else {
 		warnf("report rate: %v", err)
+	}
+
+	if s, err := dev.GamingSurface(); err == nil {
+		st.surface, st.surfaceOK = s, true
+	} else if !errors.Is(err, hidpp.ErrUnsupported) {
+		// A genuinely absent feature is not a connect warning: the UI just
+		// shows no live surface value (transient failures still warn).
+		warnf("gaming surface: %v", err)
 	}
 
 	if m, err := dev.OnboardMode(); err == nil {
@@ -437,6 +458,7 @@ type verifyDevice interface {
 	ReportRate() (int, []int, error)
 	AnalogConfig(button int) (hidpp.AnalogConfig, error)
 	CurrentProfileSector() (int, error)
+	GamingSurface() (int, error)
 }
 
 // verifyVerdict buckets one verification pass. Every checked field lands in
@@ -536,6 +558,18 @@ func verifyAppliedOn(dev verifyDevice, mode int, sw store.Software, defSlot int,
 		} else if rate != sw.RateHz {
 			v.Mismatched = append(v.Mismatched, fmt.Sprintf("report rate is %d Hz, wanted %d Hz", rate, sw.RateHz))
 		}
+		// Gaming surface: verified only when the config carries a mode
+		// (nil = never configured — nothing desired to compare). Bunny hop
+		// is not verified here: the device has no getter for it, so the
+		// write's acknowledgement is the only confirmation available.
+		if sw.SurfaceMode != nil {
+			s, err := dev.GamingSurface()
+			if err != nil {
+				v.addReadProblem("gaming surface", err)
+			} else if s != *sw.SurfaceMode {
+				v.Mismatched = append(v.Mismatched, fmt.Sprintf("gaming surface is %s, wanted %s", hidpp.SurfaceName(s), hidpp.SurfaceName(*sw.SurfaceMode)))
+			}
+		}
 		for b, s := range [2]store.AnalogSet{sw.AnalogL, sw.AnalogR} {
 			a, err := dev.AnalogConfig(b)
 			if err != nil {
@@ -617,6 +651,34 @@ func (d *Daemon) applySoftware(dev *hidpp.Device, sw store.Software) error {
 	for b, s := range [2]store.AnalogSet{sw.AnalogL, sw.AnalogR} {
 		warns = append(warns, applyAnalogSet(dev, b, s)...)
 	}
+	// Gaming surface: only written when the config actually carries a mode
+	// (nil = never configured — leave the device's current mode alone). The
+	// write is a verified read-modify-write and skips unchanged modes, so
+	// re-applying on every connect never churns the feature.
+	if sw.SurfaceMode != nil {
+		if err := dev.SetGamingSurface(*sw.SurfaceMode); err != nil {
+			if !errors.Is(err, hidpp.ErrUnsupported) {
+				warns = append(warns, fmt.Sprintf("gaming surface %s: %v", hidpp.SurfaceName(*sw.SurfaceMode), err))
+			}
+		} else {
+			// SetGamingSurface verified the mode by read-back; cache it so
+			// the snapshot is honest before the next live poll.
+			d.mu.Lock()
+			d.liveSurface, d.surfaceOK = *sw.SurfaceMode, true
+			d.mu.Unlock()
+		}
+	}
+	// Bunny hop is volatile on the device (fn0 has no getter), so the
+	// desired value is re-issued on every apply: 0 = off keeps the wire and
+	// the config in agreement even after a power cycle or a G HUB write.
+	// The setter's acknowledgement is the only confirmation the protocol
+	// offers — the encoding itself was verified behaviorally on the live
+	// device (docs: internal/hidpp/surface.go header).
+	if err := dev.SetHostBunnyHopMs(sw.BunnyHopMs); err != nil {
+		if !errors.Is(err, hidpp.ErrUnsupported) {
+			warns = append(warns, fmt.Sprintf("bunny hop %d ms: %v", sw.BunnyHopMs, err))
+		}
+	}
 	if rateDeferred {
 		msg := fmt.Sprintf("report rate %d Hz deferred: current connection supports up to %d Hz (8000 Hz needs LIGHTSPEED wireless)", sw.RateHz, ceiling)
 		if len(warns) > 0 {
@@ -682,6 +744,11 @@ func (d *Daemon) refreshLive() error {
 		if cur, sup, err := dev.ReportRate(); err == nil {
 			d.mu.Lock()
 			d.liveRate, d.rateSupport = cur, sup
+			d.mu.Unlock()
+		}
+		if s, err := dev.GamingSurface(); err == nil {
+			d.mu.Lock()
+			d.liveSurface, d.surfaceOK = s, true
 			d.mu.Unlock()
 		}
 		if b, err := dev.Battery(); err == nil {
@@ -1100,6 +1167,104 @@ func (d *Daemon) setRate(hz int) error {
 	}
 	if err != nil {
 		d.notePending(fmt.Sprintf("report rate %d Hz: %v", hz, err))
+		return err
+	}
+	d.trayUpdate()
+	return nil
+}
+
+// setGamingSurface stores and applies the gaming-surface mode (software
+// mode only). The write is the verified read-modify-write of ModeStatus
+// 0x8090 fn1 — the hidpp layer reads back the mode itself and skips the
+// write when the device already reports it — so there is no separate
+// confirmation step: the setter's success is the confirmation.
+func (d *Daemon) setGamingSurface(mode int) error {
+	d.txnMu.Lock() // one settings transaction: persist + write + read-back (review M1)
+	defer d.txnMu.Unlock()
+	if mode < hidpp.SurfaceAuto || mode > hidpp.SurfaceOff {
+		return fmt.Errorf("gaming surface mode %d out of range (0 = Auto, 1 = On, 2 = Off)", mode)
+	}
+	d.mu.Lock()
+	if d.cfg.Mode != store.ModeSoftware {
+		d.mu.Unlock()
+		return errors.New("gaming surface setting requires software mode; the mode is a host-mode feature")
+	}
+	// Respect known feature availability, like setRate's ceiling guard: a
+	// connected device that does not expose 0x8090 fails clearly instead of
+	// persisting a setting that can never apply. Offline the availability
+	// is unknown — store it and let connect re-check.
+	if d.connected && !d.surfaceOK {
+		d.mu.Unlock()
+		return errors.New("gaming surface is not exposed by this device")
+	}
+	d.cfg.Software.SurfaceMode = &mode
+	err := store.SaveConfig(d.cfg)
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	d.resetPending()
+	err = d.withDevice(func(dev *hidpp.Device) error {
+		if err := dev.SetGamingSurface(mode); err != nil {
+			return err
+		}
+		// SetGamingSurface verified the mode by read-back; cache it so the
+		// snapshot is honest immediately, before the next live poll.
+		d.mu.Lock()
+		d.liveSurface, d.surfaceOK = mode, true
+		d.mu.Unlock()
+		return nil
+	})
+	if errors.Is(err, ErrNotConnected) {
+		return nil // stored; the live setter runs on connect
+	}
+	if err != nil {
+		if !errors.Is(err, hidpp.ErrUnsupported) {
+			d.notePending(fmt.Sprintf("gaming surface %s: %v", hidpp.SurfaceName(mode), err))
+		}
+		return err
+	}
+	d.trayUpdate()
+	return nil
+}
+
+// setBunnyHopMs stores and applies the host bunny-hop (scroll-wheel filter)
+// window: 0 = off, otherwise 100..1000 ms in steps of 10. The device has no
+// getter for this setting (fn0 reads zeros), so the write's acknowledgement
+// is the only confirmation the protocol offers — the encoding itself was
+// verified behaviorally on the live device (internal/hidpp/surface.go
+// header). The setting is volatile: applySoftware re-issues it on connect.
+func (d *Daemon) setBunnyHopMs(ms int) error {
+	d.txnMu.Lock() // one settings transaction: persist + write (review M1)
+	defer d.txnMu.Unlock()
+	if ms != 0 && (ms < hidpp.BunnyHopMinMs || ms > hidpp.BunnyHopMaxMs || ms%hidpp.BunnyHopStepMs != 0) {
+		return fmt.Errorf("bunny hop %d ms out of range: 0 (off) or %d..%d ms in steps of %d",
+			ms, hidpp.BunnyHopMinMs, hidpp.BunnyHopMaxMs, hidpp.BunnyHopStepMs)
+	}
+	d.mu.Lock()
+	if d.cfg.Mode != store.ModeSoftware {
+		d.mu.Unlock()
+		return errors.New("bunny hop setting requires software mode; it is a host-mode feature")
+	}
+	d.cfg.Software.BunnyHopMs = ms
+	err := store.SaveConfig(d.cfg)
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+
+	d.resetPending()
+	err = d.withDevice(func(dev *hidpp.Device) error {
+		return dev.SetHostBunnyHopMs(ms)
+	})
+	if errors.Is(err, ErrNotConnected) {
+		return nil // stored; the live setter runs on connect
+	}
+	if err != nil {
+		if !errors.Is(err, hidpp.ErrUnsupported) {
+			d.notePending(fmt.Sprintf("bunny hop %d ms: %v", ms, err))
+		}
 		return err
 	}
 	d.trayUpdate()

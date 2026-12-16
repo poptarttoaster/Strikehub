@@ -37,7 +37,7 @@ func (a *App) buildButtons() fyne.CanvasObject {
 	assignSection := panel("Button assignments — onboard profile", "",
 		container.NewVBox(a.assignHint, a.assignBox))
 
-	note := wrapText(widget.NewLabel("Wheel tilt, lift-off distance and gaming surface mode are not exposed by this device's firmware, so they are intentionally not shown here."))
+	note := wrapText(widget.NewLabel("Wheel tilt and lift-off distance are not exposed by this device's firmware, so they are intentionally not shown here. Gaming surface and bunny hop live on the Gaming tab."))
 	note.TextStyle = fyne.TextStyle{Italic: true}
 	note.Wrapping = fyne.TextWrapWord
 

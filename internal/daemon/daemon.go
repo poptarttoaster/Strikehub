@@ -98,6 +98,8 @@ type Daemon struct {
 	liveDPI      int
 	liveRate     int
 	rateSupport  []int
+	liveSurface  int // gaming-surface mode (hidpp.Surface*), cached
+	surfaceOK    bool
 	profiles     []hidpp.Profile
 	pinfo        hidpp.ProfileInfo
 	activeSector int
@@ -586,6 +588,7 @@ func (d *Daemon) connectAsync() {
 	d.caps, d.capsOK = st.caps, true
 	d.analog, d.analogOK = st.analog, st.analogOK
 	d.liveDPI, d.liveRate, d.rateSupport = st.dpi.Current, st.rate, st.rateSupported
+	d.liveSurface, d.surfaceOK = st.surface, st.surfaceOK
 	d.profiles, d.pinfo = st.profiles, st.pinfo
 	d.activeSector, d.activeSlot = st.activeSector, st.activeSlot
 	d.devMode = st.mode
@@ -872,6 +875,30 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 			return nil, err
 		}
 		if err := d.setRate(p.Hz); err != nil {
+			return nil, err
+		}
+		return d.Snapshot(), nil
+
+	case "SetGamingSurface":
+		var p struct {
+			Mode int `json:"mode"`
+		}
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		if err := d.setGamingSurface(p.Mode); err != nil {
+			return nil, err
+		}
+		return d.Snapshot(), nil
+
+	case "SetBunnyHop":
+		var p struct {
+			Ms int `json:"ms"`
+		}
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		if err := d.setBunnyHopMs(p.Ms); err != nil {
 			return nil, err
 		}
 		return d.Snapshot(), nil

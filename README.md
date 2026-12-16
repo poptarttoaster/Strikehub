@@ -123,8 +123,10 @@ Then replug the dongle (or reboot).
 ```
 
 The daemon registers the tray icon and spawns the GUI hidden; click the tray
-icon to open it. Config lives in `$XDG_CONFIG_HOME/strikehub`, falling back
-to `~/.config/strikehub` when `XDG_CONFIG_HOME` is unset; enabling autostart
+icon to open it. A manually-started `strikehub-gui` also begins hidden — set
+`STRIKEHUB_SHOW=1` to have its window appear right away. Config lives in
+`$XDG_CONFIG_HOME/strikehub`, falling back to `~/.config/strikehub` when
+`XDG_CONFIG_HOME` is unset; enabling autostart
 writes a standard XDG autostart entry under the same base
 (`$XDG_CONFIG_HOME/autostart/strikehub.desktop`).
 

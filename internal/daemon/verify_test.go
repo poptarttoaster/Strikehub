@@ -17,19 +17,21 @@ import (
 
 // fakeVerifyDevice scripts every verifyDevice getter.
 type fakeVerifyDevice struct {
-	mode      byte
-	modeErr   error
-	dpiX      int
-	dpiY      int
-	dpiHasY   bool
-	dpiErr    error
-	rate      int
-	rateSup   []int
-	rateErr   error
-	analog    [2]hidpp.AnalogConfig
-	analogErr [2]error
-	sector    int
-	sectorErr error
+	mode       byte
+	modeErr    error
+	dpiX       int
+	dpiY       int
+	dpiHasY    bool
+	dpiErr     error
+	rate       int
+	rateSup    []int
+	rateErr    error
+	analog     [2]hidpp.AnalogConfig
+	analogErr  [2]error
+	sector     int
+	sectorErr  error
+	surface    int
+	surfaceErr error
 }
 
 func (f fakeVerifyDevice) OnboardMode() (byte, error) { return f.mode, f.modeErr }
@@ -41,6 +43,7 @@ func (f fakeVerifyDevice) AnalogConfig(b int) (hidpp.AnalogConfig, error) {
 	return f.analog[b], f.analogErr[b]
 }
 func (f fakeVerifyDevice) CurrentProfileSector() (int, error) { return f.sector, f.sectorErr }
+func (f fakeVerifyDevice) GamingSurface() (int, error)        { return f.surface, f.surfaceErr }
 
 // matchingSoftware returns the desired settings the fake below reports, so
 // a fully-matching verdict is the baseline every failure test deviates from.

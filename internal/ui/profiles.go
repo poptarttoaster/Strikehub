@@ -16,6 +16,8 @@ import (
 	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
+
+	"strikehub/internal/hidpp"
 )
 
 var slotLabels = []string{"Slot 1", "Slot 2", "Slot 3", "Slot 4", "Slot 5"}
@@ -374,11 +376,20 @@ func (a *App) renderSoftware(s stateSnapshot) {
 			name += "  ● active"
 		}
 		sw := sp.Software
-		summary := wrapText(widget.NewLabel(fmt.Sprintf(
+		summaryText := fmt.Sprintf(
 			"%d × %d DPI · %d Hz · L: act %d, rt %d, hap %d · R: act %d, rt %d, hap %d",
 			sw.DPIX, sw.DPIY, sw.RateHz,
 			sw.AnalogL.Actuation, sw.AnalogL.Rapid, sw.AnalogL.Haptics,
-			sw.AnalogR.Actuation, sw.AnalogR.Rapid, sw.AnalogR.Haptics)))
+			sw.AnalogR.Actuation, sw.AnalogR.Rapid, sw.AnalogR.Haptics)
+		// The dialog does not edit these, but they are carried through on
+		// save — list them so the carry-over is visible in the preset row.
+		if sw.SurfaceMode != nil {
+			summaryText += " · surface " + strings.ToLower(hidpp.SurfaceName(*sw.SurfaceMode))
+		}
+		if sw.BunnyHopMs > 0 {
+			summaryText += fmt.Sprintf(" · bhop %d ms", sw.BunnyHopMs)
+		}
+		summary := wrapText(widget.NewLabel(summaryText))
 		summary.TextStyle = fyne.TextStyle{Italic: true}
 
 		applyBtn := widget.NewButtonWithIcon("Apply", theme.MediaPlayIcon(), func() {
@@ -495,6 +506,11 @@ func (a *App) openEditPresetDialog(sp softwareProfileView) {
 			RateHz:  rate,
 			AnalogL: side(Lw, sw.AnalogL),
 			AnalogR: side(Rw, sw.AnalogR),
+			// Device-level settings the dialog does not edit: carried
+			// through so editing a preset never wipes them (the Gaming
+			// tab is where they change live).
+			SurfaceMode: sw.SurfaceMode,
+			BunnyHopMs:  sw.BunnyHopMs,
 		}
 		a.mutate("SaveSoftwareProfile", map[string]any{"name": sp.Name, "software": newSW})
 		a.softStatus.SetText("Updated preset " + sp.Name)

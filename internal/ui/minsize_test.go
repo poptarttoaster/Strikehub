@@ -25,6 +25,7 @@ func TestContentMinSizes(t *testing.T) {
 		container.NewTabItemWithIcon("Profiles", theme.StorageIcon(), a.buildProfiles()),
 		container.NewTabItemWithIcon("Buttons", theme.GridIcon(), a.buildButtons()),
 		container.NewTabItemWithIcon("Haptics", theme.MediaPlayIcon(), a.buildHaptics()),
+		container.NewTabItemWithIcon("Gaming", theme.ComputerIcon(), a.buildGaming()),
 		container.NewTabItemWithIcon("Settings", theme.SettingsIcon(), a.buildSettings()),
 	)
 	content := container.NewBorder(nil, a.buildBanner(), nil, nil, a.tabs)

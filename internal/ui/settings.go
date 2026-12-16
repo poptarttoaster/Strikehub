@@ -127,6 +127,8 @@ func (a *App) buildSettings() fyne.CanvasObject {
 		"✔ Left/right actuation point — 1–10",
 		"✔ Left/right rapid trigger + minimum actuation — 1–5",
 		"✔ Left/right click haptics — 0–6 (0 = Off)",
+		"✔ Gaming surface mode — Auto/On/Off (ModeStatus 0x8090), every write verified by read-back",
+		"✔ Bunny hop (bhop) — scroll-wheel filter 100–1000 ms in steps of 10 (0 = Off); volatile, re-applied on every connect",
 		"✔ Button assignments — mouse buttons, keyboard keys with modifiers, media keys, mouse functions",
 		"✔ Onboard profiles (5 slots) — edit, rename, enable/disable, duplicate, import/export, set default, global lock",
 		"✔ Software presets — unlimited, create/edit/delete/apply manually",
@@ -135,10 +137,8 @@ func (a *App) buildSettings() fyne.CanvasObject {
 	}
 	unsupported := []string{
 		"✖ Lift-off distance — not exposed by this device's firmware",
-		"✖ Gaming surface mode — not exposed",
 		"✖ Wheel tilt assignment — not exposed",
 		"✖ Rapid trigger Off — no verified encoding on this firmware (the level-0 write is rejected); levels 1–5 apply",
-		"✖ BHOP (bunny-hop) tuning — not part of the verified protocol",
 		"✖ Separate wired vs wireless rate values — single rate control; USB-wired automatically caps at 1000 Hz",
 		"✖ Automatic game-profile switching — Wayland forbids detecting other applications' windows",
 		"✖ Live button remapping outside onboard profiles — the device has no such feature",

@@ -42,6 +42,18 @@ type Software struct {
 	WiredHz int       `json:"wiredHz,omitempty"` // only meaningful once verified
 	AnalogL AnalogSet `json:"analogL"`
 	AnalogR AnalogSet `json:"analogR"`
+
+	// SurfaceMode is the gaming-surface setting (0 = Auto, 1 = On, 2 = Off,
+	// hidpp.Surface*). nil means "never configured": apply leaves the
+	// device's current mode alone. The pointer keeps upgrades migration-safe
+	// — configs saved before this field existed unmarshal to nil, so a
+	// daemon update never silently flips the user's surface mode.
+	SurfaceMode *int `json:"surfaceMode,omitempty"`
+
+	// BunnyHopMs is the host bunny-hop (scroll-wheel filter) window:
+	// 0 = off, otherwise 100..1000 ms in steps of 10. The setting is volatile
+	// on the device, so apply re-issues it on every connect.
+	BunnyHopMs int `json:"bunnyHopMs"`
 }
 
 // SoftwareProfile is a named, unlimited-count software-mode preset. Without
@@ -235,6 +247,17 @@ func clampSoftware(s *Software) {
 		a.Actuation = clamp(a.Actuation, 1, 10)
 		a.Rapid = clamp(a.Rapid, 1, 5)
 		a.Haptics = clamp(a.Haptics, 0, 6)
+	}
+	// Gaming surface: only 0/1/2 are encodable (ModeStatus status1 bits
+	// 1-2); anything else reverts to "never configured" so apply leaves the
+	// device alone instead of writing a reserved value.
+	if s.SurfaceMode != nil && (*s.SurfaceMode < 0 || *s.SurfaceMode > 2) {
+		s.SurfaceMode = nil
+	}
+	// Bunny hop: 0 (off) or 100..1000 ms in steps of 10 — the wire byte is
+	// ms/10, so anything else cannot be encoded and reverts to off.
+	if s.BunnyHopMs != 0 && (s.BunnyHopMs < 100 || s.BunnyHopMs > 1000 || s.BunnyHopMs%10 != 0) {
+		s.BunnyHopMs = 0
 	}
 }
 

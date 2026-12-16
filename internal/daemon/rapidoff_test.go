@@ -29,7 +29,10 @@ type analogWireSet struct {
 
 // fakeApplyMouse is the test side of the socket pair. It tracks the
 // "hardware" state read-backs observe, records every analog set call, and
-// rejects a rapid-trigger level-0 write like the tested firmware does.
+// rejects a rapid-trigger level-0 write like the tested firmware does. It
+// also serves the gaming-surface (0x8090) and bunny-hop (0x80E0) features
+// and records their writes, so the surface/bhop apply and setter paths are
+// exercisable without hardware.
 type fakeApplyMouse struct {
 	t *testing.T
 	w *os.File
@@ -40,6 +43,15 @@ type fakeApplyMouse struct {
 	analog     [2][3]int // actuation, rapid, haptics per button
 	analogSets []analogWireSet
 	rejected   []analogWireSet // level-0 rapid writes the fake refused
+
+	// Gaming surface (ModeStatus 0x8090) and bunny hop (0x80E0).
+	surface1      byte     // status1 the fake reports/accepts (bits 1-2 = mode)
+	surfaceWrites [][]byte // fn1 ModeStatus writes as received (params[:4])
+	bhopBytes     []byte   // fn2 bunny-hop bytes as received
+	// noSurface/noBhop make IRoot report the feature absent (index 0), so
+	// the daemon's ErrUnsupported silent-skip discipline is testable.
+	noSurface bool
+	noBhop    bool
 }
 
 func (f *fakeApplyMouse) serve() {
@@ -57,6 +69,9 @@ func (f *fakeApplyMouse) serve() {
 		switch {
 		case idx == 0x00 && fn == 0 && len(params) >= 2: // IRoot: feature lookup
 			id := uint16(params[0])<<8 | uint16(params[1])
+			f.mu.Lock()
+			noSurface, noBhop := f.noSurface, f.noBhop
+			f.mu.Unlock()
 			switch id {
 			case 0x2201: // classic adjustable DPI at index 1
 				f.respond(idx, req[3], 0x01, 0x00)
@@ -64,6 +79,18 @@ func (f *fakeApplyMouse) serve() {
 				f.respond(idx, req[3], 0x02, 0x00)
 			case 0x1B0C: // analog buttons at index 5
 				f.respond(idx, req[3], 0x05, 0x00)
+			case 0x8090: // ModeStatus (gaming surface) at index 6
+				if noSurface {
+					f.respond(idx, req[3], 0x00, 0x00) // absent
+				} else {
+					f.respond(idx, req[3], 0x06, 0x00)
+				}
+			case 0x80E0: // BunnyHopping at index 7
+				if noBhop {
+					f.respond(idx, req[3], 0x00, 0x00) // absent
+				} else {
+					f.respond(idx, req[3], 0x07, 0x00)
+				}
 			default: // extended DPI/rate, onboard profiles, everything else: absent
 				f.respond(idx, req[3], 0x00, 0x00)
 			}
@@ -117,6 +144,26 @@ func (f *fakeApplyMouse) serve() {
 			f.analog[w.button] = [3]int{w.actuation, w.rapid, w.haptics}
 			f.mu.Unlock()
 			f.respond(idx, req[3])
+		case idx == 0x06 && fn == 0x00: // ModeStatus get: [version, status1]
+			f.mu.Lock()
+			s1 := f.surface1
+			f.mu.Unlock()
+			f.respond(idx, req[3], 0x03, s1)
+		case idx == 0x06 && fn == 0x01 && len(params) >= 4: // ModeStatus set
+			// [field0, status1, changeMask0, changeMask1]; the write
+			// replaces status1, so store it for the read-back.
+			f.mu.Lock()
+			f.surfaceWrites = append(f.surfaceWrites, append([]byte(nil), params[:4]...))
+			f.surface1 = params[1]
+			f.mu.Unlock()
+			f.respond(idx, req[3])
+		case idx == 0x07 && fn == 0x02 && len(params) >= 1: // bunny-hop set: ms/10 byte
+			f.mu.Lock()
+			f.bhopBytes = append(f.bhopBytes, params[0])
+			f.mu.Unlock()
+			f.respond(idx, req[3])
+		case idx == 0x07 && fn == 0x00: // bunny-hop get: no getter, reads zeros
+			f.respond(idx, req[3], 0x00, 0x00, 0x00, 0x00)
 		default:
 			// Unknown call: a well-formed empty success keeps the daemon
 			// from stalling on a timeout.

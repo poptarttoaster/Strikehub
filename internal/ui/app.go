@@ -65,6 +65,13 @@ const (
 	dpiStep       = 20
 	refreshPeriod = 2 * time.Second
 	debounceDelay = 350 * time.Millisecond
+
+	// bhopMinMs/bhopMaxMs/bhopStepMs are the verified host bunny-hop
+	// (scroll-wheel filter) limits of this device (internal/hidpp/surface.go):
+	// the wire byte is milliseconds ÷ 10, and 0 means off.
+	bhopMinMs  = 100
+	bhopMaxMs  = 1000
+	bhopStepMs = 10
 )
 
 // capabilityRates is the device's full hardware polling-rate range (0x8061
@@ -108,6 +115,9 @@ type liveView struct {
 	DPI           int   `json:"dpi"`
 	RateHz        int   `json:"rateHz"`
 	RateSupported []int `json:"rateSupported"`
+	// Surface is the gaming-surface mode the device reports (0 = Auto,
+	// 1 = On, 2 = Off); nil when the read failed or the feature is absent.
+	Surface *int `json:"surface,omitempty"`
 }
 
 type analogSetView struct {
@@ -134,6 +144,13 @@ type softwareState struct {
 	RateHz  int           `json:"rateHz"`
 	AnalogL analogSetView `json:"analogL"`
 	AnalogR analogSetView `json:"analogR"`
+
+	// SurfaceMode is the gaming-surface setting (0 = Auto, 1 = On, 2 = Off);
+	// nil means "never configured" — applying leaves the device alone.
+	SurfaceMode *int `json:"surfaceMode,omitempty"`
+	// BunnyHopMs is the host bunny-hop window: 0 = off, otherwise
+	// 100..1000 ms in steps of 10 (volatile; re-applied on connect).
+	BunnyHopMs int `json:"bunnyHopMs"`
 }
 
 type softwareProfileView struct {
@@ -273,6 +290,13 @@ type App struct {
 	assignSlot    int
 	focusedAssign int
 
+	// gaming tab
+	surfaceSel  *widget.Select
+	surfaceHint *widget.Label
+	bhopEntry   *widget.Entry
+	bhopHint    *widget.Label
+	bhopDeb     *debouncer
+
 	// settings
 	hitsEntry   *widget.Entry
 	hitsOut     *widget.Label
@@ -348,6 +372,7 @@ func Run() error {
 		container.NewTabItemWithIcon("Profiles", theme.StorageIcon(), a.buildProfiles()),
 		container.NewTabItemWithIcon("Buttons", theme.GridIcon(), a.buildButtons()),
 		container.NewTabItemWithIcon("Haptics", theme.MediaPlayIcon(), a.buildHaptics()),
+		container.NewTabItemWithIcon("Gaming", theme.ComputerIcon(), a.buildGaming()),
 		container.NewTabItemWithIcon("Settings", theme.SettingsIcon(), a.buildSettings()),
 	)
 	a.tabs.OnChanged = func(ti *container.TabItem) { a.onTabSelected(ti) }
