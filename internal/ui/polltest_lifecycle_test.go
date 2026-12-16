@@ -300,20 +300,20 @@ func TestPollTestWatcherRetiresOnTerminal(t *testing.T) {
 }
 
 // TestPollTestCancelOnTabExit covers the tab-exit path: leaving the
-// Diagnostics tab while a test runs fires the cancel, the cancelled
-// snapshot deactivates the UI, and the watcher does not keep polling. The
-// watcher's next status pull is gated so the cancel response lands first —
-// mirroring the common case — but the assertions hold either way: whether
-// the watcher retired at its tick-top check or applied the gated snapshot,
-// it must stop afterwards.
+// Diagnostics tab while a test runs fires the cancel — naming the run id the
+// daemon published — the cancelled snapshot deactivates the UI, and the
+// watcher does not keep polling. The watcher's next status pull is gated so
+// the cancel response lands first — mirroring the common case — but the
+// assertions hold either way: whether the watcher retired at its tick-top
+// check or applied the gated snapshot, it must stop afterwards.
 func TestPollTestCancelOnTabExit(t *testing.T) {
 	fd, client := newFakePollDaemon(t)
 	fd.responder = func(method string, n int) (any, string) {
 		switch method {
 		case "StartPollTest":
-			return pollTestView{State: pollStateWaiting, Device: "fake"}, ""
+			return pollTestView{State: pollStateWaiting, Device: "fake", RunID: 3}, ""
 		case "CancelPollTest", "PollTestStatus":
-			return pollTestView{State: pollStateCancelled, Message: "Test cancelled."}, ""
+			return pollTestView{State: pollStateCancelled, Message: "Test cancelled.", RunID: 3}, ""
 		}
 		t.Errorf("unexpected method %s", method)
 		return nil, "unexpected " + method
@@ -334,6 +334,11 @@ func TestPollTestCancelOnTabExit(t *testing.T) {
 	waitPollCond(t, 3*time.Second, "the tab exit to fire the cancel", func() bool {
 		return fd.count("CancelPollTest") == 1
 	})
+	// The cancel names the run the daemon published, not "whatever is
+	// running": a delayed duplicate can never stop a newer test.
+	if got := fd.lastBody(t, "CancelPollTest")["runId"]; got != float64(3) {
+		t.Errorf("cancel runId = %v, want 3", got)
+	}
 	waitPollCond(t, 3*time.Second, "the cancel response to be applied", func() bool {
 		return !a.pollActive.Load()
 	})
@@ -355,47 +360,55 @@ func TestPollTestCancelOnTabExit(t *testing.T) {
 
 // TestPollTestCancelWhileStarting covers the cancel landing while the
 // StartPollTest RPC is still in flight (tab exit / hide-to-tray / window
-// close in that window): the UI must fire the cancel even though no test is
-// active yet, and the cancel must not bump the generation. The daemon-side
-// honouring of cancelReq (the reserved generation) is covered by the runner
-// tests in internal/polltest.
+// close in that window). The daemon has not published the run id yet, so no
+// cancel RPC can leave: the UI records the intent synchronously and waits.
+// When the start response lands with the test active, the start handler
+// hands it back through the same cancel path, naming the run the response
+// just published — and never spawns the watcher. The cancel's own response
+// renders the final state.
 //
 // Synchronization note: under the fyne test driver every fyne.Do closure
-// runs inline on the RPC goroutine that queued it, so the start handler's
-// error path and the cancel handler's response would each write the same
-// widgets from two goroutines whose vector clocks the race detector cannot
-// order through the unix-socket round-trips. The real app serialises these
-// closures on fyne's main thread and has no such race; to keep the hermetic
-// test deterministic the pending cancel is superseded with a newer
-// generation before it is released — the exact supersession the generation
-// guard exists for — so its handler discards the stale snapshot and the
-// start handler is left as the only widget writer.
+// runs inline on the RPC goroutine that queued it. The only widget writer
+// here is the cancel response's closure (the start handler's hand-back path
+// writes nothing but the Cancel button's disable, which happens-before the
+// response goroutine is spawned), so no two closures overlap without a
+// happens-before edge; the test observes each step through an atomic or the
+// fake daemon's log before the next one runs.
 func TestPollTestCancelWhileStarting(t *testing.T) {
 	fd, client := newFakePollDaemon(t)
 	fd.responder = func(method string, n int) (any, string) {
 		switch method {
 		case "StartPollTest":
-			// The daemon honours the in-flight cancel and hands the
-			// start back unstarted.
-			return nil, "polling-rate test cancelled before it started"
+			// The daemon never saw a cancel (the run id did not exist
+			// yet) and started the test anyway; the response carries
+			// the id the hand-back must name.
+			return pollTestView{State: pollStateWaiting, Device: "fake", RunID: 7}, ""
 		case "CancelPollTest":
-			// A cancel during the reservation reports the current state,
-			// which is still idle.
-			return pollTestView{State: pollStateIdle}, ""
+			return pollTestView{State: pollStateCancelled, Message: "Test cancelled.", RunID: 7}, ""
 		}
 		t.Errorf("unexpected method %s", method)
 		return nil, "unexpected " + method
 	}
 	fd.gateResponse("StartPollTest")
-	fd.gateResponse("CancelPollTest")
 	a := newPollTestApp(t, client)
 
 	a.startPollTest()  // RPC in flight: pollStarting set, generation 1
 	a.cancelPollTest() // hide-to-tray / tab exit / close all funnel here
 
-	waitPollCond(t, 3*time.Second, "the cancel during start to fire the RPC", func() bool {
-		return fd.count("CancelPollTest") == 1
-	})
+	// The intent is recorded synchronously, and no RPC has left: the run
+	// id is unknown until the start response lands, and the hand-back
+	// below fires the cancel then. (cancelPollTest is synchronous — it
+	// either records the intent or fires the RPC, and the in-flight
+	// marker is set only on the firing path — so these hold with no wait.)
+	if got := a.pollCancelGen.Load(); got != 2 {
+		t.Errorf("cancel intent must be recorded synchronously: pollCancelGen = %d, want 2", got)
+	}
+	if a.pollCancelSent.Load() != 0 {
+		t.Error("no cancel RPC may be marked in flight while the run id is unknown")
+	}
+	if got := fd.count("CancelPollTest"); got != 0 {
+		t.Errorf("cancel RPCs while the start is in flight: got %d, want 0", got)
+	}
 	if !a.pollStarting.Load() {
 		t.Error("pollStarting must still be set: the start response is gated")
 	}
@@ -403,99 +416,9 @@ func TestPollTestCancelWhileStarting(t *testing.T) {
 		t.Errorf("a cancel must not bump the generation: got %d", g)
 	}
 
-	// Release the start; the daemon hands the test back unstarted. The
-	// start handler's error path is the only widget writer in this test.
-	fd.release("StartPollTest")
-	waitPollCond(t, 3*time.Second, "the start error to be handled", func() bool {
-		return !a.pollStarting.Load()
-	})
-	if a.pollActive.Load() {
-		t.Error("a cancelled-before-started test must not be active")
-	}
-
-	// Supersede the still-pending cancel with a newer generation, then
-	// release it: its handler's generation check must discard the stale
-	// snapshot rather than repaint over the handled start error.
-	a.pollGen.Add(1)
-	fd.release("CancelPollTest")
-	time.Sleep(50 * time.Millisecond) // let the stale cancel handler run
-	if a.pollActive.Load() {
-		t.Error("a superseded cancel must not reactivate the UI")
-	}
-	if g := a.pollGen.Load(); g != 2 {
-		t.Errorf("generation after supersede: got %d, want 2", g)
-	}
-}
-
-// TestPollTestCancelBeforeStartOrdering covers the out-of-order delivery
-// the generation-keyed cancel intent exists for. The user cancels while
-// the StartPollTest RPC is in flight, but the daemon processes the cancel
-// first: nothing is reserved or active yet, so it fails. The daemon then
-// processes the start, which reserves and runs a test the user already
-// handed back. The start response must not reactivate the UI or spawn a
-// watcher: the intent was recorded synchronously when the cancel was
-// clicked (keyed to the generation), so the start handler fires a
-// follow-up cancel and lets that response render the terminal state.
-//
-// Every response is gated so the closures run in the order the real
-// daemon produces them — start response, the user's failed cancel, the
-// status resync it triggers, the follow-up cancel — and each step is
-// observed through an atomic (pollStarting / pollActive) or the fake
-// daemon's log before the next gate opens, so no two widget-writing
-// closures overlap without a happens-before edge.
-func TestPollTestCancelBeforeStartOrdering(t *testing.T) {
-	fd, client := newFakePollDaemon(t)
-	fd.responder = func(method string, n int) (any, string) {
-		switch method {
-		case "StartPollTest":
-			// The daemon already answered the cancel (nothing was
-			// reserved), then processed the start: the test runs anyway.
-			return pollTestView{State: pollStateWaiting, Device: "fake"}, ""
-		case "CancelPollTest":
-			if n == 1 {
-				// Out of order: the start has not been reserved yet, so
-				// the daemon finds nothing to cancel.
-				return nil, "no active polling-rate test"
-			}
-			// The follow-up cancel from the start handler lands on the
-			// now-active test: the daemon cancels it.
-			return pollTestView{State: pollStateCancelled, Message: "Test cancelled."}, ""
-		case "PollTestStatus":
-			// The resync after the failed cancel is served once the
-			// start has been processed: the daemon reports the test
-			// active — that is the truth at that moment.
-			return pollTestView{State: pollStateRunning, RateHz: 1000, Samples: 100}, ""
-		}
-		t.Errorf("unexpected method %s", method)
-		return nil, "unexpected " + method
-	}
-	fd.gateResponse("StartPollTest")
-	fd.gateResponse("CancelPollTest") // the user's cancel
-	fd.gateResponse("CancelPollTest") // the follow-up cancel
-	fd.gateResponse("PollTestStatus") // the resync
-	a := newPollTestApp(t, client)
-
-	a.startPollTest()  // gen 1: the RPC is in flight
-	a.cancelPollTest() // intent recorded for gen 1; the RPC is in flight
-
-	waitPollCond(t, 3*time.Second, "the cancel to reach the daemon", func() bool {
-		return fd.count("CancelPollTest") == 1
-	})
-	// The intent must be recorded synchronously, before the RPC leaves —
-	// that is what lets the start handler recognise the race later.
-	if got := a.pollCancelGen.Load(); got != 2 {
-		t.Errorf("cancel intent must be recorded synchronously: pollCancelGen = %d, want 2", got)
-	}
-	if !a.pollStarting.Load() {
-		t.Error("pollStarting must be set while the start RPC is in flight")
-	}
-	if g := a.pollGen.Load(); g != 1 {
-		t.Errorf("a cancel must not bump the generation: got %d", g)
-	}
-
-	// The start succeeds despite the earlier cancel. Its response must
-	// take the cancel-intent branch: no reactivation, no watcher, and a
-	// follow-up cancel for the test nobody is watching.
+	// Release the start: the response takes the cancel-intent branch —
+	// no reactivation, no watcher — and hands the test back, naming the
+	// run the response published.
 	fd.release("StartPollTest")
 	waitPollCond(t, 3*time.Second, "the start response to be handled", func() bool {
 		return !a.pollStarting.Load()
@@ -503,42 +426,163 @@ func TestPollTestCancelBeforeStartOrdering(t *testing.T) {
 	if a.pollActive.Load() {
 		t.Error("a start superseded by a recorded cancel must not reactivate the UI")
 	}
-	waitPollCond(t, 3*time.Second, "the follow-up cancel to reach the daemon", func() bool {
-		return fd.count("CancelPollTest") == 2
+	waitPollCond(t, 3*time.Second, "the hand-back cancel to reach the daemon", func() bool {
+		return fd.count("CancelPollTest") == 1
 	})
-
-	// Release the user's cancel: it fails (nothing was reserved), so its
-	// error path resyncs via PollTestStatus. The follow-up cancel stays
-	// gated until the resync has been applied, mirroring the daemon's
-	// ordering — the terminal render comes last.
-	fd.release("CancelPollTest")
-	waitPollCond(t, 3*time.Second, "the failed cancel to resync", func() bool {
-		return fd.count("PollTestStatus") == 1
-	})
-	fd.release("PollTestStatus")
-	waitPollCond(t, 3*time.Second, "the resync to be applied", func() bool {
-		return a.pollActive.Load()
-	})
-	fd.release("CancelPollTest")
-	waitPollCond(t, 3*time.Second, "the follow-up cancel to be applied", func() bool {
-		return !a.pollActive.Load()
-	})
-	if g := a.pollGen.Load(); g != 1 {
-		t.Errorf("generation after the handed-back test: got %d, want 1", g)
+	if got := fd.lastBody(t, "CancelPollTest")["runId"]; got != float64(7) {
+		t.Errorf("hand-back cancel runId = %v, want the run id the start response published (7)", got)
 	}
 
-	// No watcher exists for the handed-back test: the single status
-	// resync is the only poll, and nothing polls again afterwards.
-	n := fd.count("PollTestStatus")
+	// The cancel's own response renders the final state — the handed-back
+	// test stays cancelled, and the UI was never active.
+	waitPollCond(t, 3*time.Second, "the cancel response to be applied", func() bool {
+		return a.pollRunID.Load() == 7
+	})
+	if a.pollActive.Load() {
+		t.Error("a handed-back test must not be active")
+	}
+
+	// No watcher exists for the handed-back test: nothing polls status
+	// at all, now or later.
 	time.Sleep(3 * pollStatusPeriod)
-	if got := fd.count("PollTestStatus"); got != n {
-		t.Errorf("a watcher was spawned for a cancelled test: %d → %d status polls", n, got)
+	if got := fd.count("PollTestStatus"); got != 0 {
+		t.Errorf("a watcher was spawned for a cancelled test: %d status polls, want 0", got)
 	}
 	if got := fd.count("StartPollTest"); got != 1 {
 		t.Errorf("start RPCs: got %d, want exactly 1", got)
 	}
-	if got := fd.count("CancelPollTest"); got != 2 {
-		t.Errorf("cancel RPCs: got %d, want exactly 2", got)
+	if got := fd.count("CancelPollTest"); got != 1 {
+		t.Errorf("cancel RPCs: got %d, want exactly 1 (the intent coalesces into the hand-back)", got)
+	}
+	if g := a.pollGen.Load(); g != 1 {
+		t.Errorf("generation after the handed-back test: got %d, want 1", g)
+	}
+}
+
+// TestPollTestCancelWhileStartFails covers the other half of the
+// cancel-during-start window: the intent is recorded, but the daemon never
+// starts the test (the start RPC fails — e.g. it was refused or ended on
+// its own). A hand-back names a run that does not exist, so none may fire:
+// the start handler's error path renders the failure, no cancel RPC leaves,
+// and no watcher is spawned.
+func TestPollTestCancelWhileStartFails(t *testing.T) {
+	fd, client := newFakePollDaemon(t)
+	fd.responder = func(method string, n int) (any, string) {
+		switch method {
+		case "StartPollTest":
+			return nil, "polling-rate test cancelled before it started"
+		}
+		t.Errorf("unexpected method %s", method)
+		return nil, "unexpected " + method
+	}
+	fd.gateResponse("StartPollTest")
+	a := newPollTestApp(t, client)
+
+	a.startPollTest()  // RPC in flight: pollStarting set, generation 1
+	a.cancelPollTest() // intent recorded for gen 1; no RPC can fire yet
+
+	if got := a.pollCancelGen.Load(); got != 2 {
+		t.Errorf("cancel intent must be recorded synchronously: pollCancelGen = %d, want 2", got)
+	}
+	if got := fd.count("CancelPollTest"); got != 0 {
+		t.Errorf("cancel RPCs while the start is in flight: got %d, want 0", got)
+	}
+
+	// Release the start: the error path is the only widget writer, and it
+	// must not hand the test back — the test never became active.
+	fd.release("StartPollTest")
+	waitPollCond(t, 3*time.Second, "the start error to be handled", func() bool {
+		return !a.pollStarting.Load()
+	})
+	if a.pollActive.Load() {
+		t.Error("a failed start must not be active")
+	}
+	if got := fd.count("CancelPollTest"); got != 0 {
+		t.Errorf("cancel RPCs after a failed start: got %d, want 0 (no run to name)", got)
+	}
+
+	// No watcher: nothing polls again.
+	time.Sleep(3 * pollStatusPeriod)
+	if got := fd.count("PollTestStatus"); got != 0 {
+		t.Errorf("a watcher was spawned for a failed start: %d status polls, want 0", got)
+	}
+	if g := a.pollGen.Load(); g != 1 {
+		t.Errorf("generation after the failed start: got %d, want 1", g)
+	}
+}
+
+// TestPollTestDuplicateCancelCoalesces covers the coalescing of duplicate
+// cancels: tab exit, hide-to-tray, and the Cancel button all funnel into
+// cancelPollTest, and any of them may fire while another cancel for the same
+// run is already on the wire. The intent is recorded once per generation and
+// at most one RPC leaves per run: the second trigger coalesces into the
+// in-flight one instead of sending a duplicate. (The daemon treats a
+// repeated cancel of the same run as a harmless no-op anyway — see
+// internal/daemon — but one RPC per run keeps the wire honest.)
+func TestPollTestDuplicateCancelCoalesces(t *testing.T) {
+	fd, client := newFakePollDaemon(t)
+	fd.responder = func(method string, n int) (any, string) {
+		switch method {
+		case "StartPollTest":
+			return pollTestView{State: pollStateWaiting, Device: "fake", RunID: 9}, ""
+		case "CancelPollTest", "PollTestStatus":
+			return pollTestView{State: pollStateCancelled, Message: "Test cancelled.", RunID: 9}, ""
+		}
+		t.Errorf("unexpected method %s", method)
+		return nil, "unexpected " + method
+	}
+	fd.gateResponse("CancelPollTest") // the first cancel stays on the wire
+	fd.gateResponse("PollTestStatus") // the watcher's fetch, released last
+	a := newPollTestApp(t, client)
+
+	a.startPollTest()
+	waitPollCond(t, 3*time.Second, "the waiting state to be applied", func() bool {
+		return a.pollActive.Load()
+	})
+	waitPollCond(t, 3*time.Second, "the watcher's fetch to reach the daemon", func() bool {
+		return fd.count("PollTestStatus") == 1
+	})
+
+	// Tab exit fires the first cancel; it is gated, so the RPC is on the
+	// wire when the next trigger arrives.
+	a.prevTab = "Diagnostics"
+	a.onTabSelected(a.tabs.Items[0])
+	waitPollCond(t, 3*time.Second, "the first cancel to reach the daemon", func() bool {
+		return fd.count("CancelPollTest") == 1
+	})
+	if a.pollCancelSent.Load() != 1 {
+		t.Error("the in-flight marker must be set while the cancel RPC is on the wire")
+	}
+
+	// Hide-to-tray / the Cancel button funnel here too: both must
+	// coalesce into the in-flight RPC instead of sending a duplicate.
+	a.cancelPollTest()
+	a.cancelPollTest()
+	time.Sleep(50 * time.Millisecond) // a fired duplicate would have reached the daemon by now
+	if got := fd.count("CancelPollTest"); got != 1 {
+		t.Errorf("cancel RPCs after duplicate triggers: got %d, want 1 (coalesced)", got)
+	}
+	if got := fd.lastBody(t, "CancelPollTest")["runId"]; got != float64(9) {
+		t.Errorf("cancel runId = %v, want 9", got)
+	}
+
+	// Release the first cancel: its response deactivates the UI; then the
+	// watcher's gated fetch lands on an already-cancelled test and the
+	// watcher retires without fetching again.
+	fd.release("CancelPollTest")
+	waitPollCond(t, 3*time.Second, "the cancel response to be applied", func() bool {
+		return !a.pollActive.Load()
+	})
+	fd.release("PollTestStatus")
+	time.Sleep(3 * pollStatusPeriod)
+	if got := fd.count("PollTestStatus"); got != 1 {
+		t.Errorf("status polls after cancellation: %d → %d, want the watcher to have retired", 1, got)
+	}
+	if got := fd.count("CancelPollTest"); got != 1 {
+		t.Errorf("cancel RPCs: got %d, want exactly 1", got)
+	}
+	if g := a.pollGen.Load(); g != 1 {
+		t.Errorf("generation: got %d, want 1", g)
 	}
 }
 
@@ -556,14 +600,14 @@ func TestPollTestStaleStatusAfterCancel(t *testing.T) {
 	fd.responder = func(method string, n int) (any, string) {
 		switch method {
 		case "StartPollTest":
-			return pollTestView{State: pollStateWaiting, Device: "fake"}, ""
+			return pollTestView{State: pollStateWaiting, Device: "fake", RunID: 5}, ""
 		case "CancelPollTest":
-			return pollTestView{State: pollStateCancelled, Message: "Test cancelled."}, ""
+			return pollTestView{State: pollStateCancelled, Message: "Test cancelled.", RunID: 5}, ""
 		case "PollTestStatus":
 			// The watcher's in-flight fetch: served before the cancel
 			// was processed, so the daemon still reports the test
 			// active.
-			return pollTestView{State: pollStateRunning, RateHz: 1000, Samples: 100}, ""
+			return pollTestView{State: pollStateRunning, RateHz: 1000, Samples: 100, RunID: 5}, ""
 		}
 		t.Errorf("unexpected method %s", method)
 		return nil, "unexpected " + method
@@ -586,6 +630,10 @@ func TestPollTestStaleStatusAfterCancel(t *testing.T) {
 	waitPollCond(t, 3*time.Second, "the tab exit to fire the cancel", func() bool {
 		return fd.count("CancelPollTest") == 1
 	})
+	// The cancel names the run the daemon published.
+	if got := fd.lastBody(t, "CancelPollTest")["runId"]; got != float64(5) {
+		t.Errorf("cancel runId = %v, want 5", got)
+	}
 	waitPollCond(t, 3*time.Second, "the cancel response to be applied", func() bool {
 		return !a.pollActive.Load()
 	})
@@ -625,18 +673,23 @@ func TestPollTestOldCancelCannotStopNewTest(t *testing.T) {
 	fd.responder = func(method string, n int) (any, string) {
 		switch method {
 		case "StartPollTest":
-			return pollTestView{State: pollStateWaiting, Device: "fake"}, ""
+			// Each generation's run carries its own id: gen 1 is
+			// run 1, gen 2 is run 2.
+			if n == 1 {
+				return pollTestView{State: pollStateWaiting, Device: "fake", RunID: 1}, ""
+			}
+			return pollTestView{State: pollStateWaiting, Device: "fake", RunID: 2}, ""
 		case "CancelPollTest":
-			return pollTestView{State: pollStateCancelled, Message: "Test cancelled."}, ""
+			return pollTestView{State: pollStateCancelled, Message: "Test cancelled.", RunID: 1}, ""
 		case "PollTestStatus":
 			if n == 1 {
 				// Gen 1's in-flight watcher fetch: still active when
 				// served, then discarded as stale (see the test above).
-				return pollTestView{State: pollStateRunning, RateHz: 1000, Samples: 100}, ""
+				return pollTestView{State: pollStateRunning, RateHz: 1000, Samples: 100, RunID: 1}, ""
 			}
 			// Gen 2's watcher fetch: the new test completes normally.
 			return pollTestView{State: pollStateDone, Reliable: true, TypicalHz: 1000,
-				MedianMs: 1.0, Samples: 8000}, ""
+				MedianMs: 1.0, Samples: 8000, RunID: 2}, ""
 		}
 		t.Errorf("unexpected method %s", method)
 		return nil, "unexpected " + method

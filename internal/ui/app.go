@@ -318,14 +318,26 @@ type App struct {
 	pollGen      atomic.Uint64
 	// pollCancelGen records the generation a cancel was requested for,
 	// stored as gen+1 (0 = none). The user's cancel — Cancel button, tab
-	// exit, hide-to-tray, window close — is recorded synchronously before
-	// its RPC leaves, because the daemon may process the cancel before the
-	// start (both RPCs race over the socket): the start then reserves a
-	// test nobody is watching, and its response must not reactivate the UI
-	// or spawn a watcher. Keyed by generation, so a later start supersedes
-	// the intent and an old cancel can never stop a newer test.
+	// exit, hide-to-tray, window close — is recorded synchronously: a
+	// cancel arriving while the StartPollTest RPC is in flight cannot name
+	// the run yet (the daemon publishes the id only with the start
+	// response), so the intent is remembered there and the start response
+	// hands the test back instead of reactivating the UI or spawning a
+	// watcher. Keyed by generation, so a later start supersedes the intent
+	// and an old cancel can never stop a newer test.
 	pollCancelGen atomic.Uint64
-	prevTab       string // previous tab name, for cancel-on-exit
+	// pollRunID is the daemon-side run id the UI last rendered (0 = none
+	// known): set from every status snapshot, cleared when a start begins.
+	// CancelPollTest names this id; the daemon checks it under its runner
+	// lock, so a delayed or duplicated cancel can never stop a newer run.
+	pollRunID atomic.Int64
+	// pollCancelSent is the generation whose CancelPollTest RPC is on the
+	// wire (0 = none). Tab exit, hide-to-tray, and the Cancel button all
+	// funnel into cancelPollTest; coalescing on this marker keeps at most
+	// one cancel RPC in flight per run. The marker lifts when the response
+	// is handled, so a failed cancel can still be retried.
+	pollCancelSent atomic.Uint64
+	prevTab        string // previous tab name, for cancel-on-exit
 
 	// settings
 	hitsEntry   *widget.Entry
@@ -421,9 +433,16 @@ func Run() error {
 			// watcher render that still runs while the process winds down
 			// must not reactivate a test the user just closed away.
 			a.pollCancelGen.Store(a.pollGen.Load() + 1)
-			go func() {
-				_ = a.client.Call("CancelPollTest", nil, nil)
-			}()
+			if runID := a.pollRunID.Load(); runID > 0 {
+				// The run id names the test on the daemon; a delayed or
+				// duplicated cancel can never stop a newer run. With no id
+				// known yet (the start RPC is still in flight) there is
+				// nothing to name: the daemon's own shutdown and lifetime
+				// bounds above are the backstop.
+				go func() {
+					_ = a.client.Call("CancelPollTest", map[string]any{"runId": runID}, nil)
+				}()
+			}
 		}
 		close(a.done)
 	})

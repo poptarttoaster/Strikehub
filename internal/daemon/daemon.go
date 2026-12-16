@@ -796,7 +796,16 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 		return d.poll.Status(), nil
 
 	case "CancelPollTest":
-		if err := d.poll.Cancel(); err != nil {
+		// Cancel names the run to stop: the daemon checks the ID under
+		// the runner lock, so a delayed or duplicated cancel (tab exit
+		// and hide-to-tray both fire) can never stop a newer test.
+		var p struct {
+			RunID int64 `json:"runId"`
+		}
+		if err := decode(params, &p); err != nil {
+			return nil, err
+		}
+		if err := d.poll.Cancel(p.RunID); err != nil {
 			return nil, err
 		}
 		return d.poll.Status(), nil

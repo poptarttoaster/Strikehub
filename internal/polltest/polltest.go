@@ -50,8 +50,13 @@ const (
 
 // Status is the snapshot the daemon API serves to the GUI. Terminal states
 // carry the final numbers; waiting/running carry the live graph and rate.
+// RunID identifies the test the snapshot describes: the daemon assigns it
+// when Start reserves the run, and CancelPollTest checks it under the runner
+// lock so a cancel can only ever stop the run it names (review finding: a
+// delayed cancel must not stop a newer test).
 type Status struct {
 	State     string    `json:"state"`
+	RunID     int64     `json:"runId"`
 	Device    string    `json:"device"`
 	ElapsedMs int64     `json:"elapsedMs"` // ms since motion began
 	RateHz    float64   `json:"rateHz"`    // live rate of the most recent reported window (0 until one is reportable)
@@ -104,7 +109,10 @@ type runState struct {
 }
 
 // Runner owns at most one test. All methods are safe for
-// concurrent use; the API server may call them from any goroutine.
+// concurrent use; the API server may call them from any goroutine. The
+// per-run identifier the API exposes is the generation: it is assigned when
+// a Start reserves the run and published with the run's status, so a cancel
+// can name the exact run it means to stop.
 type Runner struct {
 	mu           sync.Mutex
 	status       Status
@@ -140,11 +148,12 @@ func NewRunner(opts ...Option) *Runner {
 // Start begins a test. It fails fast — with a clear error and no state
 // change — when the runner is shutting down, when one is already active or
 // starting, when no SUPERSTRIKE input node exists, when the node choice is
-// ambiguous, or when the device cannot be opened. A Cancel that arrives
-// while the device is still being opened is recorded against the reserved
-// generation and honored before the test publishes. On success the test is
-// in the waiting state: the measurement clock starts at the first motion
-// frame.
+// ambiguous, or when the device cannot be opened. The run is identified by
+// its generation, assigned here at reservation and published in the status;
+// a Cancel that arrives while the device is still being opened is recorded
+// against that reserved run and honored before the test publishes. On
+// success the test is in the waiting state: the measurement clock starts at
+// the first motion frame.
 func (r *Runner) Start() error {
 	r.mu.Lock()
 	if r.shuttingDown {
@@ -206,7 +215,7 @@ func (r *Runner) Start() error {
 	}
 	r.cancelCh = make(chan struct{})
 	r.cur = rs
-	r.status = Status{State: StateWaiting, Device: cand.Describe()}
+	r.status = Status{State: StateWaiting, Device: cand.Describe(), RunID: int64(gen)}
 	r.reserved = 0
 	r.cancelReq = 0
 	r.mu.Unlock()
@@ -228,18 +237,32 @@ func (r *Runner) releaseReserved(gen int) {
 	r.mu.Unlock()
 }
 
-// Cancel stops the active test and reports it immediately (the read loop
-// notices the closed channel within one slice period and closes the
-// measurement handle). A Cancel that arrives while a Start is still opening
-// the device is recorded against the reserved generation: Start notices it
-// before publishing and hands the test back unstarted. Only when no test is
-// in flight and none is starting is it an error. The state flip and the
-// close happen under one lock hold, so two concurrent Cancels cannot
-// double-close, and an immediate restart is not blocked by the dying loop.
-func (r *Runner) Cancel() error {
+// Cancel stops the run named by runID and reports it immediately (the read
+// loop notices the closed channel within one slice period and closes the
+// measurement handle). The ID is checked under the runner lock before
+// anything is cancelled: a missing, stale, or unknown ID never stops the
+// active test — that is the ownership guarantee a delayed duplicate cancel
+// (tab exit and hide-to-tray both cancelling, one landing after a newer
+// test started) relies on. Repeated cancellation of the same run is
+// harmless: once the run reached a terminal state the repeat just reports
+// the current status. A Cancel that arrives while a Start is still opening
+// the device is recorded against the reserved run: Start notices it before
+// publishing and hands the test back unstarted. The state flip and the
+// close happen under one lock hold, so two concurrent Cancels of the same
+// run cannot double-close, and an immediate restart is not blocked by the
+// dying loop.
+func (r *Runner) Cancel(runID int64) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if runID <= 0 {
+		return errors.New("missing polling-rate test id")
+	}
 	if r.status.active() {
+		if int64(r.gen) != runID {
+			// A test is in flight, but it is not the run this cancel
+			// names: leave it alone (the delayed-cancel case).
+			return fmt.Errorf("no active polling-rate test with id %d", runID)
+		}
 		r.status.State = StateCancelled
 		r.status.Message = "Test cancelled."
 		close(r.cancelCh)
@@ -247,12 +270,21 @@ func (r *Runner) Cancel() error {
 		return nil
 	}
 	if r.reserved != 0 {
-		// A Start is still opening the device; remember the request so Start
-		// can honor it before publishing.
+		if int64(r.reserved) != runID {
+			return fmt.Errorf("no starting polling-rate test with id %d", runID)
+		}
+		// A Start is still opening the device; remember the request so
+		// Start can honor it before publishing.
 		r.cancelReq = r.reserved
 		return nil
 	}
-	return errors.New("no active polling-rate test")
+	if int64(r.status.RunID) == runID {
+		// The run already reached a terminal state (cancelled, done,
+		// timeout, or error): a repeated cancel of the same run is a
+		// harmless no-op that reports the current status.
+		return nil
+	}
+	return fmt.Errorf("no polling-rate test with id %d", runID)
 }
 
 // Shutdown marks the runner shut down and cancels any active test without
@@ -481,9 +513,13 @@ func (r *Runner) finalize(gen int, rs *runState) {
 		r.cancelCh = nil
 		return
 	}
+	// The run keeps its ID through the terminal snapshot: a later cancel
+	// naming this run is then a harmless repeat, not a stale-ID error.
+	runID := r.status.RunID
 	r.status = Status{
 		State:     StateDone,
 		Device:    r.status.Device,
+		RunID:     runID,
 		Message:   msg,
 		TypicalHz: s.TypicalHz,
 		MedianMs:  s.MedianMs,

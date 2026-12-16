@@ -190,12 +190,17 @@ func TestRunnerWaitingForMotion(t *testing.T) {
 		t.Errorf("live samples = %d, want >= 1 while running", st.Samples)
 	}
 
-	// Cancel stops it, and only one cancel is accepted.
-	if err := r.Cancel(); err != nil {
+	// Cancel stops the run it names, and a repeat of the same cancel is a
+	// harmless no-op: the run already reached its terminal state.
+	runID := r.Status().RunID
+	if runID <= 0 {
+		t.Fatalf("run id = %d, want a positive id", runID)
+	}
+	if err := r.Cancel(runID); err != nil {
 		t.Fatalf("Cancel: %v", err)
 	}
-	if err := r.Cancel(); err == nil {
-		t.Fatal("second Cancel succeeded; want a no-active-test error")
+	if err := r.Cancel(runID); err != nil {
+		t.Fatalf("repeated Cancel of the same run: %v; want a harmless no-op", err)
 	}
 	if st := r.Status(); st.State != StateCancelled {
 		t.Errorf("state = %q, want %q", st.State, StateCancelled)
@@ -484,7 +489,7 @@ func TestRunnerRestartAfterCancel(t *testing.T) {
 	if err := r.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if err := r.Cancel(); err != nil {
+	if err := r.Cancel(r.Status().RunID); err != nil {
 		t.Fatalf("Cancel: %v", err)
 	}
 	clock.advance(slicePeriod + 50*time.Millisecond)
@@ -539,6 +544,17 @@ func waitOpenBegun(t *testing.T, opened chan struct{}) {
 	}
 }
 
+// reservedRunID reads the generation the in-flight Start reserved. Test-only:
+// a reserved run has no published status yet, so a cancel that arrives
+// mid-open can only name it through the runner itself. (The GUI never fires
+// this — it records the intent and hands the test back when the start
+// response lands — but a client that knows the id must be served.)
+func reservedRunID(r *Runner) int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return int64(r.gen)
+}
+
 // TestRunnerStartRejectedWhileOpening is the regression test for the review
 // finding: a Start that is still opening the device must block a second Start
 // instead of letting two tests race for the reservation. The second Start
@@ -567,7 +583,7 @@ func TestRunnerStartRejectedWhileOpening(t *testing.T) {
 	}
 
 	// The reservation is released once the test publishes: Cancel works.
-	if err := r.Cancel(); err != nil {
+	if err := r.Cancel(r.Status().RunID); err != nil {
 		t.Fatalf("Cancel: %v", err)
 	}
 	clock.advance(slicePeriod + 50*time.Millisecond)
@@ -590,8 +606,13 @@ func TestRunnerCancelDuringStart(t *testing.T) {
 	go func() { errCh <- r.Start() }()
 	waitOpenBegun(t, opened)
 
+	// A cancel naming any other id is refused and records nothing: the
+	// reservation belongs to the in-flight Start alone.
+	if err := r.Cancel(reservedRunID(r) + 100); err == nil {
+		t.Fatal("Cancel with a wrong id mid-open succeeded; want an error")
+	}
 	// Cancel mid-open: no error, the request is recorded for Start.
-	if err := r.Cancel(); err != nil {
+	if err := r.Cancel(reservedRunID(r)); err != nil {
 		t.Fatalf("Cancel during start: %v", err)
 	}
 	close(gate)
@@ -616,7 +637,7 @@ func TestRunnerCancelDuringStart(t *testing.T) {
 	if st := r.Status(); st.State != StateWaiting {
 		t.Errorf("state = %q, want %q", st.State, StateWaiting)
 	}
-	if err := r.Cancel(); err != nil {
+	if err := r.Cancel(r.Status().RunID); err != nil {
 		t.Fatalf("Cancel: %v", err)
 	}
 	clock.advance(slicePeriod + 50*time.Millisecond)
@@ -652,5 +673,104 @@ func TestRunnerShutdownDuringOpen(t *testing.T) {
 	// Shutdown is terminal: a later Start is rejected, not started.
 	if err := r.Start(); err == nil || !strings.Contains(err.Error(), "shutting down") {
 		t.Errorf("Start after shutdown = %v, want the shutting-down error", err)
+	}
+}
+
+// TestRunnerCancelOwnership pins the run-id ownership guarantee: a cancel
+// names the run it means to stop, and a missing, wrong, or stale id never
+// touches an active test. This is the runner-layer half of the delayed-cancel
+// regression; the API-layer scenario lives in internal/daemon.
+func TestRunnerCancelOwnership(t *testing.T) {
+	clock := newFakeClock()
+	src := &fakeSource{clock: clock}
+	r := newTestRunner(t, clock, src)
+
+	if err := r.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	runID := r.Status().RunID
+	if runID <= 0 {
+		t.Fatalf("run id = %d, want a positive id", runID)
+	}
+
+	// A missing id is refused; the active test is untouched.
+	if err := r.Cancel(0); err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Errorf("Cancel(0) = %v, want a missing-id error", err)
+	}
+	// An id no run carries is refused; the active test is untouched.
+	if err := r.Cancel(runID + 100); err == nil || !strings.Contains(err.Error(), "no active") {
+		t.Errorf("Cancel(wrong id) = %v, want a no-active-test error", err)
+	}
+	if st := r.Status(); st.State != StateWaiting {
+		t.Errorf("state = %q after refused cancels, want %q", st.State, StateWaiting)
+	}
+
+	// The id the run actually carries cancels it.
+	if err := r.Cancel(runID); err != nil {
+		t.Fatalf("Cancel(correct id): %v", err)
+	}
+	if st := r.Status(); st.State != StateCancelled {
+		t.Errorf("state = %q, want %q", st.State, StateCancelled)
+	}
+	clock.advance(slicePeriod + 50*time.Millisecond)
+	waitFor(t, 5*time.Second, func() bool { return src.isClosed() })
+}
+
+// TestRunnerStaleCancelCannotStopNewerRun is the deterministic delayed-cancel
+// regression at the runner layer: run A ends, run B starts, and a cancel that
+// was in flight for A — delivered only now — must not stop B. The old
+// id-less cancel would have killed B; the ownership check refuses the stale
+// id instead.
+func TestRunnerStaleCancelCannotStopNewerRun(t *testing.T) {
+	clock := newFakeClock()
+	src1 := &fakeSource{clock: clock}
+	cur := Source(src1)
+	r := NewRunner(
+		WithSysfsRoot(fakeTree(t)),
+		WithOpenFn(func(string) (Source, error) { return cur, nil }),
+		WithNow(clock.now),
+	)
+
+	if err := r.Start(); err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	idA := r.Status().RunID
+	if idA <= 0 {
+		t.Fatalf("run A id = %d, want a positive id", idA)
+	}
+	// End A. A cancel is the deterministic terminal path without feeding
+	// a full frame stream.
+	if err := r.Cancel(idA); err != nil {
+		t.Fatalf("Cancel A: %v", err)
+	}
+	clock.advance(slicePeriod + 50*time.Millisecond)
+	waitFor(t, 5*time.Second, func() bool { return src1.isClosed() })
+
+	// B starts on a fresh stream: the generation moves on, so B carries a
+	// fresh id distinct from A's.
+	src2 := &fakeSource{clock: clock}
+	cur = src2
+	if err := r.Start(); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	idB := r.Status().RunID
+	if idB == idA {
+		t.Fatalf("run B id = %d, want a fresh id distinct from A's %d", idB, idA)
+	}
+
+	// A's cancel, delayed until B is active: refused, and B survives.
+	if err := r.Cancel(idA); err == nil {
+		t.Fatal("stale Cancel(A) succeeded while B is active; want a refusal")
+	}
+	if st := r.Status(); st.State != StateWaiting || st.RunID != idB {
+		t.Errorf("status after stale cancel = %+v, want B still %q (id %d)", st, StateWaiting, idB)
+	}
+
+	// B's own cancel still works.
+	if err := r.Cancel(idB); err != nil {
+		t.Fatalf("Cancel B: %v", err)
+	}
+	if st := r.Status(); st.State != StateCancelled {
+		t.Errorf("state = %q, want %q", st.State, StateCancelled)
 	}
 }

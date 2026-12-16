@@ -101,14 +101,17 @@ KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{modalias}=="hid:b0003g0102v0000046
 # Wired Superstrike (direct USB): the 046d:c0a8 identity captured from the
 # kernel USB log when the mouse was plugged in by cable.
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="c0a8", MODE="0660", TAG+="uaccess"
-# Polling-rate diagnostic, wireless transport: the mouse's evdev node,
-# narrowed to the verified motion interface. An event node carries no
-# identity of its own, so ATTRS walks up the sysfs chain to the input
-# device that owns it and matches its id/vendor and id/product files
-# (046d:40bd). ID_INPUT_MOUSE — set by the input_id import in
-# 60-input-id.rules, which runs before this file — keeps the match on the
-# motion interface only.
+# Polling-rate diagnostic: the mouse's evdev motion node, one line per
+# transport. An event node carries no identity of its own, so ATTRS walks
+# up the sysfs chain to the input device that owns it and matches its
+# id/vendor and id/product files. ID_INPUT_MOUSE — set by the input_id
+# import in 60-input-id.rules, which runs before this file — keeps the
+# match on the motion interface only, excluding the mouse's own keyboard
+# collection.
+# Wireless (046d:40bd under the LIGHTSPEED receiver):
 SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="046d", ATTRS{id/product}=="40bd", ENV{ID_INPUT_MOUSE}=="1", MODE="0660", TAG+="uaccess"
+# Wired (046d:c0a8 on direct USB):
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{id/vendor}=="046d", ATTRS{id/product}=="c0a8", ENV{ID_INPUT_MOUSE}=="1", MODE="0660", TAG+="uaccess"
 EOF
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
@@ -125,58 +128,81 @@ hidraw nodes — never the receiver's or raw USB devices — so no broader acces
 is needed; the daemon skips hidraw nodes it cannot open and reports a
 permission problem only when no accessible node answers at all.
 
-The evdev line serves the polling-rate diagnostic, which counts the motion
+The evdev lines serve the polling-rate diagnostic, which counts the motion
 reports the kernel delivers to the OS; everything else StrikeHub does runs
-over hidraw alone, so it is optional if you never run that test. It is the
-narrowest match the verified topology supports:
+over hidraw alone, so they are optional if you never run that test. Each
+line is the narrowest match the verified topology supports:
 
 - An event node carries no identity of its own, so `ATTRS{id/vendor}` and
   `ATTRS{id/product}` walk up the sysfs chain to the input device that owns
   the node and read its `id/vendor` / `id/product` files — the same fields
-  the diagnostic's discovery reads. On the machine the rule was verified
-  against, the wireless mouse is the only input device under the LIGHTSPEED
-  receiver, and its node (`event2`) owns `id/vendor=046d` and
-  `id/product=40bd`.
+  the diagnostic's discovery reads. Wireless (captured while the receiver
+  was plugged in): the mouse is the only input device under the LIGHTSPEED
+  receiver, and its motion node owns `id/vendor=046d` / `id/product=40bd`.
+  Wired (captured with the mouse on cable): the device presents three USB
+  interfaces, and only the one behind interface `1.0` produces an input
+  device with the mouse identity — `input42` → `event2`,
+  `id/product=c0a8`.
 - `ENV{ID_INPUT_MOUSE}=="1"` keeps the rule on the motion interface. The
   flag comes from the `input_id` import in `60-input-id.rules`, which runs
-  before any `70-` rule, and the mouse's node carries it. On the verified
-  machine the keyboard and consumer-control event nodes that sit alongside
-  it belong to a different USB device (`3151:5030`) and carry no
-  `ID_INPUT_MOUSE`; the one sibling that does — that keyboard's mouse
-  collection — is excluded by the same vendor/product identity check.
+  before any `70-` rule, and the mouse's node carries it. Wired: the
+  mouse's own keyboard interface (`1.1` → `input43` → `event3`) carries
+  `ID_INPUT_KEYBOARD` but not `ID_INPUT_MOUSE`, and its third interface
+  (`1.2`, usbmisc) has no input child at all — so exactly one event node
+  matches the wired line. Wireless: the keyboard and consumer-control event
+  nodes that sit alongside the mouse belong to a different USB device
+  (`3151:5030`) and carry no `ID_INPUT_MOUSE`; the one sibling that does —
+  that keyboard's mouse collection — is excluded by the same
+  vendor/product identity check.
 
-What the rule actually grants: `MODE="0660"` makes the node `root:input`
-read/write, and `TAG+="uaccess"` is turned by `73-seat-late.rules` into an
-ACL entry for the user logged into the seat. On the verified machine
-`getfacl /dev/input/event2` shows owner `root`, group `input`, mode
-`crw-rw----`, plus `user:<you>:rw-` — neither `input`-group membership nor
-root is involved, and no other node is touched.
+What the rules grant, and what StrikeHub uses: `MODE="0660"` makes the node
+`root:input` read/write, and `TAG+="uaccess"` is turned by
+`73-seat-late.rules` into an ACL entry for the user logged into the seat
+(`user:<you>:rw-`) — so the grant is read/write, with neither `input`-group
+membership nor root involved, and no other node is touched. StrikeHub
+itself only ever opens the node read-only (see below), so the write half of
+the grant is unused by the diagnostic.
 
-There is deliberately no evdev line for the wired `046d:c0a8`: the wired
-mouse was not present on the verification machine, so its interface
-topology — which event node carries the motion reports, and whether
-keyboard or consumer-control collections sit beside it — could not be
-captured, and the narrowed match above cannot be verified for it. A guessed
-line would either miss the motion node or widen access past it. To close the
-gap when the mouse is connected by cable:
+The wired line is backed by a live enumeration of a connected wired mouse,
+not a guess. The `046d:c0a8` device presents three USB interfaces, and the
+walk covered all of them:
 
-1. Run the diagnostic once; a permission failure names the node it tried to
-   open (`cannot read /dev/input/eventN: permission denied`).
-2. Verify that node: `readlink /sys/class/input/eventN/device` points at
-   its input device (say `inputM`), whose `id/vendor` / `id/product` should
-   read `046d` / `c0a8`, and
+- Interface `1.0` is the mouse collection: `input42` → `event2`, carrying
+  `id/vendor=046d`, `id/product=c0a8`, `ID_INPUT_MOUSE=1`, and a REL
+  capability bitmap with REL_X/REL_Y set — the motion node the diagnostic
+  reads. It is the only event node the wired line matches.
+- Interface `1.1` is the mouse's own keyboard collection: `input43` →
+  `event3`, same vendor/product but `ID_INPUT_MOUSE` unset (only
+  `ID_INPUT_KEYBOARD`) — correctly excluded.
+- Interface `1.2` (interface class `03`, subclass `00`, usbmisc) has no
+  input child, so it produces no event node at all.
+
+If the diagnostic still reports a permission failure on a wired mouse,
+verify the whole physical device rather than assuming one node:
+
+1. Locate the mouse's USB device (`lsusb -d 046d:c0a8`); the diagnostic's
+   error also names the node it tried to open (`cannot read
+   /dev/input/eventN: permission denied`).
+2. Walk every interface of that device, not just one: for each
+   `/sys/bus/usb/devices/<busid>:1.x`, list its `input*` children, and for
+   each input device list its `event*` children. An interface can have
+   several input devices and an input device several event nodes — do not
+   stop at the first `inputM` → `eventN` pair you find.
+3. For each event node, check its owner:
+   `readlink -f /sys/class/input/eventN/device` gives the input directory;
+   its `id/vendor` / `id/product` should read `046d` / `c0a8`, and
    `udevadm info -q property -p /sys/class/input/eventN` should report
-   `ID_INPUT_MOUSE=1`.
-3. Check the input device's sibling event nodes:
-   `ls /sys/class/input/inputM/event*` — none should be a keyboard or
-   consumer-control collection that also carries `ID_INPUT_MOUSE`.
-4. Add the same-shaped line with `ATTRS{id/product}=="c0a8"`; keep the
-   wireless line if you use both transports.
+   `ID_INPUT_MOUSE=1` only for the motion node.
+4. If a `046d:c0a8` motion node exists but the rule missed it, confirm the
+   installed file matches the one above (numbered below `73`) and reload
+   udev; a node without `ID_INPUT_MOUSE` is correctly excluded and needs
+   no rule.
 
 The diagnostic opens the node read-only and never grabs it (no EVIOCGRAB),
 so measuring never disturbs the desktop or changes a mouse setting.
 
-Then replug the dongle (or reboot).
+Then replug the device — the dongle for wireless, the cable for wired — or
+reboot.
 
 ### Run
 
@@ -198,8 +224,10 @@ Verified on a physical **PRO X2 SUPERSTRIKE**: wireless over the LIGHTSPEED
 receiver (`046d:40bd`) covers onboard-profile writes, DPI, polling rate
 (measured on-device), haptics, button remapping, battery, tray, autostart,
 and GUI. Wired (direct USB-C, `046d:c0a8`) was exercised on the physical
-device for connect and the 1000 Hz polling ceiling; its udev rule is
-journal-evidence only, not a live topology probe (engineering-log detail).
+device for connect and the 1000 Hz polling ceiling; its hidraw rule rests
+on kernel-log identity evidence, and its evdev rule on a live enumeration
+of the wired mouse's interfaces (only the mouse collection's motion node
+carries `ID_INPUT_MOUSE`).
 **Bluetooth is untested and pending**: discovery targets USB hidraw devices
 and no Bluetooth verification exists in this repository. If a mode isn't
 detected, open an issue with your output — reports from untested

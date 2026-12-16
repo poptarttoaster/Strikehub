@@ -24,9 +24,13 @@ import (
 
 // pollTestView mirrors the daemon's polltest.Status JSON shape. It belongs
 // to the state-mirror convention in app.go: the GUI stays a thin client and
-// deliberately duplicates the daemon's wire shape.
+// deliberately duplicates the daemon's wire shape. RunID is the daemon-side
+// run identifier: CancelPollTest names it, and the daemon checks ownership
+// under its runner lock, so a delayed or duplicated cancel can never stop a
+// newer test.
 type pollTestView struct {
 	State     string    `json:"state"`
+	RunID     int64     `json:"runId"`
 	Device    string    `json:"device"`
 	ElapsedMs int64     `json:"elapsedMs"`
 	RateHz    float64   `json:"rateHz"`
@@ -120,6 +124,11 @@ func (a *App) startPollTest() {
 	}
 	a.pollStarting.Store(true)
 	gen := a.pollGen.Add(1)
+	// The new run's daemon-side id is unknown until the start response
+	// publishes it: a cancel arriving in this window can only record its
+	// intent (pollCancelGen) — the hand-back below fires the RPC with the
+	// id the response carries.
+	a.pollRunID.Store(0)
 	a.pollStart.Disable() // in flight: a second click must not double-start
 	var st pollTestView
 	go func() {
@@ -134,14 +143,11 @@ func (a *App) startPollTest() {
 			} else if a.cancelPending(gen) && pollActiveState(st.State) {
 				// A cancel was recorded for this generation while the
 				// start RPC was in flight, and the daemon started the
-				// test anyway: it may have processed the cancel before
-				// the start (out-of-order delivery), leaving the start to
-				// reserve a test nobody is watching. Hand it back through
-				// the same cancel path — if the test is already gone the
-				// daemon refuses the cancel and the resync repaints — and
-				// never spawn the watcher. The cancel's own response, not
-				// this snapshot, renders the final state.
-				a.cancelPollTest()
+				// test anyway: hand it back now, through the same cancel
+				// path, naming the run this response just published —
+				// and never spawn the watcher. The cancel's own response,
+				// not this snapshot, renders the final state.
+				a.cancelRun(st.RunID, gen)
 			} else {
 				a.applyPollStatus(&st)
 				if pollActiveState(st.State) {
@@ -159,16 +165,19 @@ func (a *App) startPollTest() {
 	}()
 }
 
-// cancelPollTest stops the in-flight test. It is called from the Cancel
-// button, from tab exit, from hide-to-tray, and from the window-close path.
-// A cancel that lands while the StartPollTest RPC is still in flight is
-// honoured by the daemon against the reserved generation — but the daemon
-// may also process the cancel before the start (both RPCs race over the
-// socket), in which case the cancel finds nothing and the start goes on to
-// reserve a test nobody is watching. The intent is therefore recorded
-// synchronously here, before the RPC leaves: the start handler and the
-// status renders check it and hand such a test back instead of reactivating
-// the UI.
+// cancelPollTest requests a stop for the run the UI currently knows about.
+// It is called from the Cancel button, from tab exit, from hide-to-tray, and
+// from the window-close path — any of them may fire while another cancel for
+// the same run is already on the wire, so the request coalesces: the intent
+// is recorded once per generation and at most one RPC leaves per run.
+//
+// A cancel that lands while the StartPollTest RPC is still in flight cannot
+// fire an RPC yet — the daemon has not published the run id the cancel must
+// name — so it records the intent (pollCancelGen) and returns; the start
+// handler then hands the test back through cancelRun with the id its own
+// response carries. The intent is recorded synchronously, before anything
+// else, so a start response or watcher render that still runs cannot
+// reactivate a test the user already handed back.
 func (a *App) cancelPollTest() {
 	if !a.pollActive.Load() && !a.pollStarting.Load() {
 		return
@@ -178,17 +187,55 @@ func (a *App) cancelPollTest() {
 	// this cancel's own response must still be allowed to repaint the UI.
 	gen := a.pollGen.Load()
 	a.pollCancelGen.Store(gen + 1)
+	if a.pollCancelSent.Load() == gen {
+		// A cancel RPC for this very run is already on the wire (tab
+		// exit and hide-to-tray both funnel here): coalesce into it —
+		// the daemon treats a repeated cancel of the same run as a
+		// harmless no-op anyway, but one RPC per run keeps the wire
+		// honest.
+		return
+	}
+	runID := a.pollRunID.Load()
+	if runID <= 0 {
+		// The start RPC is still in flight: the run id is unknown until
+		// its response lands, and the hand-back path fires the cancel
+		// then. The intent recorded above is what the hand-back keys on.
+		// No in-flight marker is set: none has left the wire.
+		return
+	}
+	// The marker is set only when an RPC is actually fired, so it means
+	// strictly "a cancel for this generation is on the wire" — and the
+	// response handler lifts it, making a retry possible.
+	a.pollCancelSent.Store(gen)
+	a.cancelRun(runID, gen)
+}
+
+// cancelRun fires one CancelPollTest RPC naming the run to stop, guarded by
+// the generation the cancel was requested for. The daemon checks the id
+// under its runner lock before cancelling anything, so a delayed or
+// duplicated cancel — one that lands after the run it names ended and a
+// newer test started — can never stop the newer test: the daemon refuses
+// the stale id and the error path below resyncs instead.
+func (a *App) cancelRun(runID int64, gen uint64) {
 	a.pollCancel.Disable() // in flight: a second click must not double-cancel
 	var st pollTestView
 	go func() {
-		err := a.client.Call("CancelPollTest", nil, &st)
+		err := a.client.Call("CancelPollTest", map[string]any{"runId": runID}, &st)
 		fyne.Do(func() {
+			// Lift the in-flight marker first: a retry of the same run
+			// (the cancel failed, the test is still active, the user
+			// clicks again) must not be coalesced away. Keyed by
+			// generation, so a newer start's marker is left alone.
+			if a.pollCancelSent.Load() == gen {
+				a.pollCancelSent.Store(0)
+			}
 			if a.pollGen.Load() != gen {
 				return
 			}
 			if err != nil {
-				// The test may have finished on its own while the cancel
-				// was in flight: resync from the daemon instead of guessing.
+				// The test may have ended on its own while the cancel
+				// was in flight, or the id is stale: resync from the
+				// daemon instead of guessing.
 				a.refreshPollStatus()
 				return
 			}
@@ -293,6 +340,11 @@ func (a *App) pollTest(gen uint64) {
 // applyPollStatus renders one snapshot: state line, numbers, graph, and
 // button availability. Runs on the UI thread (fyne.Do).
 func (a *App) applyPollStatus(st *pollTestView) {
+	// Record the run id this snapshot names: the cancel paths fire with
+	// it, and the start handler clears it when a new run supersedes the
+	// old one. Stored before the render completes, so the final
+	// pollActive.Store below publishes it to every reader.
+	a.pollRunID.Store(st.RunID)
 	active := pollActiveState(st.State)
 
 	switch st.State {
