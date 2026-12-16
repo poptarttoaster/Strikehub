@@ -15,6 +15,111 @@ These were the **final two** findings from the review of the
 already addressed in earlier commits. The patch was deliberately kept to
 these two findings: no daemon, protocol, config, Dashboard, or Gaming changes.
 
+## Update — pre-push review of `332749a` (2026-12-16)
+
+A pre-push review of the `332749a` branch found two further issues in the
+same two areas. **The commit carrying these fixes is the review target for
+the final state**; the body below remains the record of `b0ec796` and is
+superseded wherever this section and it disagree — including the intro's
+"no daemon changes" scope note, which round 2 does not keep (it adds an
+additive `runId` to the polltest wire shape). Still no config, Dashboard,
+Gaming, or store changes; the live daemon / GUI / `bin/` were untouched, and
+no udev rule was installed, reloaded, or triggered.
+
+### Finding 1 (round 2) — cancellation is scoped by run ID, end to end
+
+Round 1's generation-keyed intent (`pollCancelGen` / `cancelPending`) stops a
+stale cancel from re-firing, but it cannot prove the *daemon* cancels the run
+the user meant: a cancel RPC landing after a newer start could still stop the
+newer test if the daemon only checked "is anything active". Cancellation is
+now scoped by a daemon-assigned **run ID** (the runner's generation counter):
+
+- **Wire shape** (`internal/polltest`): `Status` gains `RunID int64` (json
+  `runId`). `Cancel(runID int64)` checks ownership **under the runner lock**
+  before cancelling anything:
+  - `runID <= 0` → `"missing polling-rate test id"` — a cancel with no id can
+    never stop a real test;
+  - a test is active but `gen != runID` → `"no active polling-rate test with
+    id %d"` — the delayed / duplicate-cancel case; the active run is
+    untouched;
+  - `gen == runID` → flip to `StateCancelled` and close the cancel channel
+    (state flip + close under one lock hold, so two concurrent cancels of the
+    same run cannot double-close);
+  - a Start is still opening (`reserved != 0`): `reserved == runID` records
+    `cancelReq` so Start honours it **before publishing** (hand-back
+    unstarted); `reserved != runID` → `"no starting polling-rate test with id
+    %d"`;
+  - the run already reached a terminal state and `status.RunID == runID` →
+    harmless no-op reporting current status (repeated cancel of the same run
+    is safe); any other id → `"no polling-rate test with id %d"`.
+- **Daemon** (`internal/daemon`): `CancelPollTest` decodes `{"runId": int64}`
+  and delegates to `Runner.Cancel`; reservation / `TestDuration` /
+  `IdleTimeout` / `Shutdown`-terminal semantics are unchanged.
+- **Server-side-state regressions** (`internal/polltest/runner_test.go`,
+  `internal/daemon/polltest_test.go`): a missing / stale / wrong id never
+  cancels the active or reserved run; a repeated cancel of the same run is
+  harmless; a cancel during Start is honoured before publish; a delayed
+  cancel cannot stop a newer run (fresh distinct id); ids are monotonic.
+- **GUI** (`internal/ui`): `pollRunID` (the run id the UI last rendered,
+  stored in `applyPollStatus` **before** `pollActive.Store`) and
+  `pollCancelSent` (the generation whose Cancel RPC is on the wire — set
+  **only** when an RPC actually leaves) back a new `cancelRun(runID, gen)`
+  helper. `cancelPollTest` records the intent (`pollCancelGen`), coalesces on
+  `pollCancelSent` (at most one cancel RPC per generation — tab exit,
+  hide-to-tray, and the Cancel button all funnel here), and fires `cancelRun`
+  with the current `pollRunID`. The start handler's hand-back fires
+  `cancelRun(st.RunID, gen)` — the id its own start response published — and
+  spawns **no** watcher. Window-close sends `{"runId": …}` only when
+  `pollRunID > 0`. Round 1's `pollCancelGen` / `cancelPending` are retained
+  for synchronous intent recording and the stale-snapshot guard. All RPCs
+  stay off the UI thread.
+
+### Finding 2 (round 2) — the wired evdev rule is restored, with live evidence
+
+Round 1 dropped the wired `046d:c0a8` evdev line because the wired mouse was
+absent and its topology could not be captured. The wired mouse has since
+been connected, and its **whole physical device** was enumerated read-only
+across all three USB interfaces (no `udevadm test` / `trigger`, no rule
+installed):
+
+- `3-1:1.0` → HID `…C0A8.0020` → `input42` → `event2`: `id/vendor=046d`,
+  `id/product=c0a8`, `ID_INPUT_MOUSE=1`, REL bitmap carrying REL_X/REL_Y —
+  the motion node. **The only event node the wired line matches**, and the
+  node `Discover` / `SelectX2` select.
+- `3-1:1.1` → HID `…C0A8.0021` → `input43` → `event3`: same vendor/product
+  but `ID_INPUT_KEYBOARD` and no `ID_INPUT_MOUSE` — correctly excluded.
+- `3-1:1.2` → HID `…C0A8.0022` (interface class `03`, subclass `00`,
+  usbmisc): no input child, so no event node at all.
+
+The README therefore **restores** the wired evdev line
+(`ATTRS{id/product}=="c0a8"` + `ENV{ID_INPUT_MOUSE}=="1"`), keeps both
+hidraw lines and the wireless evdev line, and rewrites the wired
+troubleshooting to walk the **whole** device across every interface / input
+parent rather than assuming a single `inputM` → `eventN`. The wireless
+line's evidence is **historical** — the LIGHTSPEED receiver was unplugged
+during this round and could not be re-captured; the README says so rather
+than claiming a fresh capture. ACL prose now separates what the rule
+**grants** (`MODE=0660` `root:input` + `uaccess` → `user:<you>:rw-`, i.e.
+read/write) from what StrikeHub **does** (opens evdev read-only, no
+`EVIOCGRAB`), and no longer cites a live `getfacl` as proof the rule fired —
+on this machine the observed ACL on the event nodes comes from OpenRGB's
+broad `046d` `uaccess` rule (`60-openrgb.rules`), not from the recommended
+one. Still no `input`-group / root advice; unrelated devices (MonsGeek
+`3151:5030`, fifine `3142:0c33`) stay out of both rules.
+
+### Round-2 verification
+
+- `gofmt -l` over the seven touched Go files (`internal/polltest/polltest.go`,
+  `internal/polltest/runner_test.go`, `internal/daemon/daemon.go`,
+  `internal/daemon/polltest_test.go`, `internal/ui/app.go`,
+  `internal/ui/diagnostics.go`, `internal/ui/polltest_lifecycle_test.go`):
+  clean. `git diff --check`: clean. `go build ./...`, `go vet ./...`: clean.
+- `go test -count=1 ./...` and `go test -race -count=1 ./...`: all packages
+  ok.
+- Cancellation regressions under `-race -v`: `internal/polltest` 6/6,
+  `internal/daemon` 8/8 `TestPollTestAPI*`, `internal/ui` 8/8 `TestPollTest*`
+  — all PASS.
+
 ## 1. Product requirement (what the change must satisfy)
 
 **Finding 1 — the Diagnostics polling test must cancel reliably when the
