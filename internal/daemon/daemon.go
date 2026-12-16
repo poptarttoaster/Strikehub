@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"strikehub/internal/hidpp"
+	"strikehub/internal/polltest"
 	"strikehub/internal/store"
 	"strikehub/internal/tray"
 )
@@ -115,6 +116,14 @@ type Daemon struct {
 	// a duplicate. Guarded by mu.
 	guiPid int
 
+	// poll runs the on-demand polling-rate diagnostic (read-only evdev).
+	// It is deliberately independent of the HID++ path above: it never
+	// takes devMu, txnMu, or mu, so a measurement can run while the mouse
+	// is disconnected from hidraw or a settings transaction is in flight.
+	// A field rather than inline construction so tests inject a fake sysfs
+	// root (same pattern as discover) without touching real devices.
+	poll *polltest.Runner
+
 	shutdownOnce sync.Once
 }
 
@@ -131,6 +140,7 @@ func New(cfg *store.Config, logf Logf) *Daemon {
 		done:     make(chan struct{}),
 		started:  time.Now(),
 		devMode:  byte(cfg.Mode),
+		poll:     polltest.NewRunner(),
 	}
 }
 
@@ -151,6 +161,10 @@ func (d *Daemon) Shutdown() {
 			d.dev = nil
 		}
 		d.devMu.Unlock()
+		// Stop any in-flight polling-rate test before the process exits so
+		// its evdev handle is never left open. Shutdown never blocks: the
+		// read loop notices within one slice period.
+		d.poll.Shutdown()
 		d.mu.Lock()
 		if d.tr != nil {
 			d.tr.Stop()
@@ -755,6 +769,24 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 
 	case "GetState":
 		return d.Snapshot(), nil
+
+	case "StartPollTest":
+		// On-demand polling-rate diagnostic. Start does discovery and open
+		// synchronously so errors (no device, ambiguity, permission) reach
+		// the caller verbatim; a second concurrent test is refused.
+		if err := d.poll.Start(); err != nil {
+			return nil, err
+		}
+		return d.poll.Status(), nil
+
+	case "CancelPollTest":
+		if err := d.poll.Cancel(); err != nil {
+			return nil, err
+		}
+		return d.poll.Status(), nil
+
+	case "PollTestStatus":
+		return d.poll.Status(), nil
 
 	case "RegisterGUI":
 		var p struct {

@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -297,6 +298,17 @@ type App struct {
 	bhopHint    *widget.Label
 	bhopDeb     *debouncer
 
+	// diagnostics tab — polling-rate test (thin client over the daemon API)
+	pollState  *widget.Label
+	pollGraph  *rateGraph
+	pollStats  *widget.Label
+	pollDetail *widget.Label
+	pollStart  *widget.Button
+	pollCancel *widget.Button
+	pollActive atomic.Bool // a test is in flight (drives the status ticker)
+	pollOnce   sync.Once   // the status-ticker goroutine starts once
+	prevTab    string      // previous tab name, for cancel-on-exit
+
 	// settings
 	hitsEntry   *widget.Entry
 	hitsOut     *widget.Label
@@ -373,13 +385,22 @@ func Run() error {
 		container.NewTabItemWithIcon("Buttons", theme.GridIcon(), a.buildButtons()),
 		container.NewTabItemWithIcon("Haptics", theme.MediaPlayIcon(), a.buildHaptics()),
 		container.NewTabItemWithIcon("Gaming", theme.ComputerIcon(), a.buildGaming()),
+		container.NewTabItemWithIcon("Diagnostics", theme.InfoIcon(), a.buildDiagnostics()),
 		container.NewTabItemWithIcon("Settings", theme.SettingsIcon(), a.buildSettings()),
 	)
 	a.tabs.OnChanged = func(ti *container.TabItem) { a.onTabSelected(ti) }
 	a.tabs.SetTabLocation(container.TabLocationLeading)
 
 	a.win.SetContent(container.NewBorder(nil, a.buildBanner(), nil, nil, a.tabs))
-	a.win.SetOnClosed(func() { close(a.done) })
+	a.win.SetOnClosed(func() {
+		// Best-effort: a test started from this window must not outlive it.
+		// The daemon also cancels on its own shutdown; a failed call here is
+		// harmless (the process is going away either way).
+		if a.pollActive.Load() {
+			_ = a.client.Call("CancelPollTest", nil, nil)
+		}
+		close(a.done)
+	})
 	a.startRefresh()
 	if os.Getenv("STRIKEHUB_DEBUG") != "" {
 		go func() {
@@ -574,6 +595,14 @@ func (a *App) registerGUI() {
 }
 
 func (a *App) onTabSelected(ti *container.TabItem) {
+	// Leaving the Diagnostics tab while a test runs cancels it: the daemon
+	// keeps the evdev handle open only for an active test, and a result
+	// nobody is watching is worth nothing. The cancel is best-effort — if
+	// it fails the next status pull resyncs the buttons.
+	if a.prevTab == "Diagnostics" && ti.Text != "Diagnostics" && a.pollActive.Load() {
+		a.cancelPollTest()
+	}
+	a.prevTab = ti.Text
 	switch ti.Text {
 	case "Profiles":
 		a.refresh()
