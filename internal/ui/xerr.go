@@ -73,18 +73,30 @@ var xErrW *os.File
 // installXErrorHandler swaps libX11's default (print-and-exit) error handler
 // for the tolerant pipe-forwarding one above. Call it before any X
 // connection is opened; repeated calls are no-ops. Best-effort: if the pipe
-// cannot be created the default handler stays and teardown races keep their
-// old fatal behaviour.
+// cannot be created, or the write descriptor cannot be made non-blocking,
+// the default handler stays and teardown races keep their old fatal
+// behaviour.
 func installXErrorHandler() {
 	xErrOnce.Do(func() {
 		r, w, err := os.Pipe()
 		if err != nil {
 			return
 		}
-		// A full pipe must never stall an X call: drop lines instead.
-		_ = unix.SetNonblock(int(w.Fd()), true)
+		// Capture the write descriptor once and make it non-blocking: a
+		// full pipe must never stall an X call — the drainer drops lines
+		// instead. The same captured descriptor goes to C: on the
+		// go1.27.5 toolchain a second os.File.Fd() call restores blocking
+		// mode on the descriptor (verified: F_GETFL drops O_NONBLOCK),
+		// which would let the X error callback block during window
+		// teardown.
+		wfd := w.Fd()
+		if err := unix.SetNonblock(int(wfd), true); err != nil {
+			r.Close()
+			w.Close()
+			return
+		}
 		xErrW = w
-		C.strikehubInstallXErr(C.int(w.Fd()))
+		C.strikehubInstallXErr(C.int(wfd))
 		go func() {
 			buf := make([]byte, 512)
 			for {
