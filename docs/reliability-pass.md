@@ -2018,4 +2018,21 @@ a scope of this project, so the README note is removed and its issue
 invitation rewritten to name the transports that exist. No code or test
 change accompanies the correction: discovery has always targeted USB hidraw
 nodes and nothing in the tree ever opened a Bluetooth transport.
+
+---
+
+## Push and CI verification (2026-12-16, user-approved)
+
+The user approved pushing the LOD bundle: `main` advanced on `origin` as a
+fast-forward `2c7b26d..7db5794` — **4 commits** (LOD feature `d2690a7`,
+sensor-tab restyle `10282b5`, review fixes `6f780e8`, docs refresh
+`7db5794`) — and the remote verified at the same SHA.
+
+GitHub Actions run #7 (`.github/workflows/ci.yml`, job `build-test`) on
+`7db5794` completed **green** on `ubuntu-latest` in ~1m22s — every step
+passed: native deps, build (including the cgo GUI/tray), vet, test and
+race tests. The external review of the LOD fixes has not signed off yet;
+this record covers the push and the CI verification only.
+
+Docs-only commit; no code, tests, daemon or device behavior changed.
 - Full feature-parity sweep against G HUB still needs the physical mouse.
