@@ -962,12 +962,18 @@ func (d *Daemon) Handle(method string, params json.RawMessage) (any, error) {
 
 	case "SetLOD":
 		var p struct {
-			Lod int `json:"lod"`
+			Lod *int `json:"lod"`
 		}
 		if err := decode(params, &p); err != nil {
 			return nil, err
 		}
-		if err := d.setLOD(p.Lod); err != nil {
+		if p.Lod == nil {
+			// A missing, null or empty lod is a malformed request, not the
+			// explicit clear: the old plain-int decode silently turned it
+			// into 0 = "do not set" and wiped the stored preference.
+			return nil, fmt.Errorf("lod is required (1 = Low, 2 = Medium, 3 = High, 0 = do not set)")
+		}
+		if err := d.setLOD(*p.Lod); err != nil {
 			return nil, err
 		}
 		return d.Snapshot(), nil

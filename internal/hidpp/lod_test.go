@@ -1,6 +1,7 @@
 package hidpp
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"strings"
@@ -441,7 +442,7 @@ func TestSetDPICarriesCurrentLOD(t *testing.T) {
 	withLOD := []byte{0x00, 0x06, 0x40, 0x00, 0x00, 0x04, 0xB0, 0x00, 0x00, 0x02} // 1600/1200, LOD 2
 	f.fn5Queue = [][]byte{withLOD}
 
-	if err := dev.SetDPI(1600, 1200); err != nil {
+	if err := dev.SetDPI(1600, 1200, nil); err != nil {
 		t.Fatalf("SetDPI: %v", err)
 	}
 	fns := f.fn6Calls()
@@ -462,7 +463,7 @@ func TestSetDPINoLODCapClearsByte(t *testing.T) {
 	f.capsByte = 0x01 // dpiY only, no LOD control
 	f.fn5Queue = [][]byte{{0x00, 0x06, 0x40, 0x00, 0x00, 0x04, 0xB0, 0x00, 0x00, 0x02}}
 
-	if err := dev.SetDPI(1600, 1200); err != nil {
+	if err := dev.SetDPI(1600, 1200, nil); err != nil {
 		t.Fatalf("SetDPI: %v", err)
 	}
 	if n := f.fn5CountBeforeFn6(); n != 0 {
@@ -485,7 +486,7 @@ func TestSetDPIClassicWireUnchanged(t *testing.T) {
 	f.feats[FeatAdjustableDPI] = 0x04 // 0x2202 absent; classic at 0x04
 	f.start()
 
-	if err := dev.SetDPI(1600, 1200); err != nil {
+	if err := dev.SetDPI(1600, 1200, nil); err != nil {
 		t.Fatalf("SetDPI classic: %v", err)
 	}
 	var got [][2]byte
@@ -500,6 +501,99 @@ func TestSetDPIClassicWireUnchanged(t *testing.T) {
 	}
 	if len(got) != 1 || got[0] != [2]byte{0x04, 0x03} {
 		t.Errorf("classic wire sequence = %v, want [(04 03)]", got)
+	}
+}
+
+// TestSetDPILodRidesSameRequest pins the saved-LOD ride: an explicit level
+// goes into fn6's byte 5 in the same request as the DPI, and the stale fn5
+// carry-read is skipped — no fn5 precedes the fn6.
+func TestSetDPILodRidesSameRequest(t *testing.T) {
+	dev, f, done := extDPIFake(t)
+	defer done()
+	f.fn5Queue = [][]byte{{0x00, 0x06, 0x40, 0x00, 0x00, 0x04, 0xB0, 0x00, 0x00, 0x02}} // read-back: 1600/1200
+
+	lod := LODHigh
+	if err := dev.SetDPI(1600, 1200, &lod); err != nil {
+		t.Fatalf("SetDPI with explicit LOD: %v", err)
+	}
+	if n := f.fn5CountBeforeFn6(); n != 0 {
+		t.Errorf("fn5 carry-reads before fn6 = %d, want 0 (an explicit LOD skips the stale carry-read)", n)
+	}
+	fns := f.fn6Calls()
+	if len(fns) != 1 {
+		t.Fatalf("fn6 calls = %d, want 1", len(fns))
+	}
+	if !paramPrefixOK(fns[0].params, []byte{0x00, 0x06, 0x40, 0x04, 0xB0, LODHigh}) {
+		t.Errorf("fn6 params = % x, want [00 06 40 04 B0 03] (1600/1200 with High riding the same request)", fns[0].params)
+	}
+}
+
+// TestSetDPILodIgnoredWithoutCap pins the unavailable-LOD handling with an
+// explicit level: the LOD capability bit clear zeroes fn6's byte 5 and
+// ignores the requested level — the DPI still applies, no error.
+func TestSetDPILodIgnoredWithoutCap(t *testing.T) {
+	dev, f, done := extDPIFake(t)
+	defer done()
+	f.capsByte = 0x01 // dpiY only, no LOD control
+	f.fn5Queue = [][]byte{{0x00, 0x06, 0x40, 0x00, 0x00, 0x04, 0xB0, 0x00, 0x00, 0x02}}
+
+	lod := LODMedium
+	if err := dev.SetDPI(1600, 1200, &lod); err != nil {
+		t.Fatalf("SetDPI without LOD capability: %v", err)
+	}
+	if n := f.fn5CountBeforeFn6(); n != 0 {
+		t.Errorf("fn5 carry-reads before fn6 = %d, want 0 (no LOD capability)", n)
+	}
+	fns := f.fn6Calls()
+	if len(fns) != 1 {
+		t.Fatalf("fn6 calls = %d, want 1", len(fns))
+	}
+	if !paramPrefixOK(fns[0].params, []byte{0x00, 0x06, 0x40, 0x04, 0xB0, 0x00}) {
+		t.Errorf("fn6 params = % x, want [00 06 40 04 B0 00] (LOD byte zeroed, requested level ignored)", fns[0].params)
+	}
+}
+
+// TestSetDPILodRangeRefused pins the entry gate: an explicit LOD outside
+// 1..3 is refused before any IO — the wire stays empty and the DPI is not
+// written.
+func TestSetDPILodRangeRefused(t *testing.T) {
+	dev, f, done := extDPIFake(t)
+	defer done()
+
+	for _, lod := range []int{0, 4, -1} {
+		v := lod
+		err := dev.SetDPI(1600, 1200, &v)
+		if err == nil || !strings.Contains(err.Error(), "out of range") {
+			t.Errorf("SetDPI with LOD %d: want out-of-range error, got %v", lod, err)
+		}
+	}
+	if calls := f.calls(); len(calls) != 0 {
+		t.Errorf("out-of-range LOD ride performed %d wire calls: %+v", len(calls), calls)
+	}
+}
+
+// TestSetDPIClassicIgnoresLod pins that the classic feature carries no LOD
+// byte: an explicit level is ignored (the fn3 write is unchanged) rather
+// than failing — the DPI still applies.
+func TestSetDPIClassicIgnoresLod(t *testing.T) {
+	dev, f, done := newLodFake(t)
+	defer done()
+	f.feats[FeatAdjustableDPI] = 0x04 // 0x2202 absent; classic at 0x04
+	f.start()
+
+	lod := LODHigh
+	if err := dev.SetDPI(1600, 1200, &lod); err != nil {
+		t.Fatalf("SetDPI classic with explicit LOD: %v", err)
+	}
+	var got [][2]byte
+	for _, c := range f.calls() {
+		if c.idx == 0x00 {
+			continue // IRoot lookups
+		}
+		got = append(got, [2]byte{c.idx, c.fn})
+	}
+	if len(got) != 1 || got[0] != [2]byte{0x04, 0x03} {
+		t.Errorf("classic wire sequence = %v, want [(04 03)] (LOD ignored)", got)
 	}
 }
 
@@ -1015,6 +1109,313 @@ func TestWriteProfileLODRecoveryFailureIsPrecise(t *testing.T) {
 	if strings.Contains(err.Error(), "original sector restored") {
 		t.Errorf("err = %v, must not claim the original was restored", err)
 	}
+}
+
+// ---------------------------------------------------------------------------
+// VerifyProfileLOD / WriteProfileEdit (onboard mode, combined edit)
+// ---------------------------------------------------------------------------
+
+// TestVerifyProfileLODAcceptsValidSector pins the zero-write gate: a sector
+// with the established layout passes, and no write transaction happens —
+// the gate only reads.
+func TestVerifyProfileLODAcceptsValidSector(t *testing.T) {
+	dev, f, done := newLodSectorFake(t)
+	defer done()
+	dev.Timeout = 2 * time.Second
+	f.seed(lodTestSector, lodBaseSector())
+
+	if err := dev.VerifyProfileLOD(lodTestSector, LODHigh); err != nil {
+		t.Fatalf("VerifyProfileLOD on a valid sector: %v", err)
+	}
+	if begins, chunks, commits, _ := f.counts(); begins != 0 || chunks != 0 || commits != 0 {
+		t.Errorf("gate performed a write: begins=%d chunks=%d commits=%d, want all 0", begins, chunks, commits)
+	}
+}
+
+// TestVerifyProfileLODRefusesBadSector pins the gate's refusals: a corrupt
+// sector (neither a computed CRC nor the factory 0xFFFF tail) is refused as
+// corruption, and a factory-tail sector whose layout evidence fails is
+// refused with both facts named — zero writes either way. An out-of-range
+// level is refused before any IO at all.
+func TestVerifyProfileLODRefusesBadSector(t *testing.T) {
+	t.Run("corrupt sector", func(t *testing.T) {
+		dev, f, done := newLodSectorFake(t)
+		defer done()
+		dev.Timeout = 2 * time.Second
+		orig := lodBaseSector()
+		orig[50] ^= 0xFF // corrupt a payload byte; the tail stays a computed CRC
+		f.seed(lodTestSector, orig)
+
+		err := dev.VerifyProfileLOD(lodTestSector, LODHigh)
+		if err == nil || !strings.Contains(err.Error(), "CRC mismatch") {
+			t.Fatalf("corrupt sector: want CRC mismatch, got %v", err)
+		}
+		if begins, _, _, _ := f.counts(); begins != 0 {
+			t.Errorf("refused sector performed %d begin-writes, want 0", begins)
+		}
+	})
+	t.Run("factory tail with bad layout", func(t *testing.T) {
+		dev, f, done := newLodSectorFake(t)
+		defer done()
+		dev.Timeout = 2 * time.Second
+		orig := lodBaseSector()
+		orig[8] = 0x07 // LOD byte outside the known values: layout not established
+		orig[253], orig[254] = 0xFF, 0xFF
+		f.seed(lodTestSector, orig)
+
+		err := dev.VerifyProfileLOD(lodTestSector, LODHigh)
+		if err == nil {
+			t.Fatal("factory-tail sector with bad layout was not refused")
+		}
+		if !strings.Contains(err.Error(), "factory-ROM 0xFFFF tail") {
+			t.Errorf("err = %v, want the factory-tail annotation", err)
+		}
+		if begins, _, _, _ := f.counts(); begins != 0 {
+			t.Errorf("refused sector performed %d begin-writes, want 0", begins)
+		}
+	})
+	t.Run("out-of-range level", func(t *testing.T) {
+		dev, f, done := newLodSectorFake(t)
+		defer done()
+		for _, lod := range []int{0, 4} {
+			err := dev.VerifyProfileLOD(lodTestSector, lod)
+			if err == nil || !strings.Contains(err.Error(), "lift-off distance must be") {
+				t.Errorf("VerifyProfileLOD(%d): want range error, got %v", lod, err)
+			}
+		}
+		if begins, _, _, reads := f.counts(); begins != 0 || reads != 0 {
+			t.Errorf("out-of-range level performed IO: begins=%d reads=%d, want 0", begins, reads)
+		}
+	})
+}
+
+// TestWriteProfileEditCombinedSingleRMW pins the combined edit: a patch over
+// name, both DPI axes, LOD and rate applies in ONE flash transaction, every
+// requested byte lands, and every other byte of the sector is preserved.
+func TestWriteProfileEditCombinedSingleRMW(t *testing.T) {
+	dev, f, done := newLodSectorFake(t)
+	defer done()
+	dev.Timeout = 2 * time.Second
+	orig := lodBaseSector()
+	f.seed(lodTestSector, orig)
+
+	name := "Gaming"
+	x, y := 1600, 1200
+	lod := LODHigh
+	hz := 500
+	if err := dev.WriteProfileEdit(lodTestSector, ProfileEdit{
+		Name:   &name,
+		DPIX:   &x,
+		DPIY:   &y,
+		LOD:    &lod,
+		RateHz: &hz,
+	}); err != nil {
+		t.Fatalf("WriteProfileEdit: %v", err)
+	}
+
+	got := f.stored(lodTestSector)
+	if len(got) != len(orig) {
+		t.Fatalf("stored sector = %d bytes, want %d", len(got), len(orig))
+	}
+	// One flash transaction for the whole edit.
+	if begins, _, commits, _ := f.counts(); begins != 1 || commits != 1 {
+		t.Errorf("combined edit performed %d begin-writes / %d commits, want 1 / 1", begins, commits)
+	}
+	// Rate byte: 500 Hz encodes as code 2.
+	if got[0] != 2 {
+		t.Errorf("rate byte = %#02x, want 0x02 (500 Hz)", got[0])
+	}
+	// Record 1: LOD High, X 1600 LE, Y 1200 LE.
+	if got[8] != LODHigh {
+		t.Errorf("record 1 LOD byte = %#02x, want %#02x (High)", got[8], LODHigh)
+	}
+	if dx, dy := int(got[9])|int(got[10])<<8, int(got[11])|int(got[12])<<8; dx != 1600 || dy != 1200 {
+		t.Errorf("record 1 DPI = %d/%d, want 1600/1200", dx, dy)
+	}
+	// Name: UTF-16LE at bytes 160..207, zero-padded.
+	wantName := make([]byte, 48)
+	for i, r := range []rune(name) {
+		wantName[i*2] = byte(r)
+		wantName[i*2+1] = byte(r >> 8)
+	}
+	if !bytes.Equal(got[160:208], wantName) {
+		t.Errorf("name region = % x, want % x", got[160:208], wantName)
+	}
+	// Everything else preserved except the patched fields and the CRC tail.
+	patched := map[int]bool{0: true, 8: true, 9: true, 10: true, 11: true, 12: true, 253: true, 254: true}
+	for i := 160; i < 208; i++ {
+		patched[i] = true
+	}
+	for i := range orig {
+		if got[i] != orig[i] && !patched[i] {
+			t.Errorf("byte %d changed (%02x -> %02x): only the patched fields and the CRC tail may differ", i, orig[i], got[i])
+		}
+	}
+	wantCRC := crc16(got[:253])
+	if uint16(got[253])<<8|uint16(got[254]) != wantCRC {
+		t.Errorf("CRC tail = %#04x, want the recomputed %#04x", uint16(got[253])<<8|uint16(got[254]), wantCRC)
+	}
+	// The decoded view agrees with the patched sector.
+	dec := DecodeProfile(lodTestSector, got)
+	if dec.DPIX != 1600 || dec.DPIY != 1200 || dec.ReportRateHz != 500 || dec.Name != name {
+		t.Errorf("decoded profile = %+v, want DPI 1600/1200, rate 500, name %q", dec, name)
+	}
+}
+
+// TestWriteProfileEditPerAxisIndependent pins the per-axis contract: a patch
+// that sets only one DPI axis leaves the other axis at the sector's stored
+// value (no fill-in from a cached view).
+func TestWriteProfileEditPerAxisIndependent(t *testing.T) {
+	dev, f, done := newLodSectorFake(t)
+	defer done()
+	dev.Timeout = 2 * time.Second
+	f.seed(lodTestSector, lodBaseSector()) // record 1: 800/600, LOD Low, 1000 Hz
+
+	x := 1600
+	if err := dev.WriteProfileEdit(lodTestSector, ProfileEdit{DPIX: &x}); err != nil {
+		t.Fatalf("WriteProfileEdit (X only): %v", err)
+	}
+	got := f.stored(lodTestSector)
+	if dx, dy := int(got[9])|int(got[10])<<8, int(got[11])|int(got[12])<<8; dx != 1600 || dy != 600 {
+		t.Errorf("record 1 DPI = %d/%d, want X patched to 1600 with Y untouched at 600", dx, dy)
+	}
+	if got[8] != LODLow || got[0] != 0x03 {
+		t.Errorf("LOD byte = %#02x, rate byte = %#02x; want Low (0x01) and 1000 Hz (0x03) untouched", got[8], got[0])
+	}
+}
+
+// TestWriteProfileEditUnchangedSkipsWrite pins the wear guard across the
+// whole edit: a patch whose fields all match the sector's current values
+// performs no flash write at all.
+func TestWriteProfileEditUnchangedSkipsWrite(t *testing.T) {
+	dev, f, done := newLodSectorFake(t)
+	defer done()
+	dev.Timeout = 2 * time.Second
+	f.seed(lodTestSector, lodBaseSector()) // 1000 Hz, 800/600, LOD Low, empty name
+
+	empty := ""
+	x, y := 800, 600
+	lod := LODLow
+	hz := 1000
+	if err := dev.WriteProfileEdit(lodTestSector, ProfileEdit{
+		Name:   &empty,
+		DPIX:   &x,
+		DPIY:   &y,
+		LOD:    &lod,
+		RateHz: &hz,
+	}); err != nil {
+		t.Fatalf("WriteProfileEdit (unchanged): %v", err)
+	}
+	if begins, chunks, commits, _ := f.counts(); begins != 0 || chunks != 0 || commits != 0 {
+		t.Errorf("unchanged edit wrote to flash: begins=%d chunks=%d commits=%d, want all 0", begins, chunks, commits)
+	}
+}
+
+// TestWriteProfileEditRejectsInvalidBeforeIO pins the pure validation: every
+// invalid field is refused before any IO — the wire stays empty.
+func TestWriteProfileEditRejectsInvalidBeforeIO(t *testing.T) {
+	dev, f, done := newLodSectorFake(t)
+	defer done()
+	dev.Timeout = 2 * time.Second
+	f.seed(lodTestSector, lodBaseSector())
+
+	longName := strings.Repeat("x", 25)
+	badDPI, badY := 50, 50000 // X below 100; Y above MaxDPI (44000)
+	badLOD := 0
+	badRate := 1500
+	for _, tc := range []struct {
+		name string
+		edit ProfileEdit
+		want string
+	}{
+		{"name too long", ProfileEdit{Name: &longName}, "name too long"},
+		{"DPI too low", ProfileEdit{DPIX: &badDPI}, "DPI must be"},
+		{"DPIY too high", ProfileEdit{DPIY: &badY}, "DPI must be"},
+		{"LOD out of range", ProfileEdit{LOD: &badLOD}, "lift-off distance must be"},
+		{"rate unsupported", ProfileEdit{RateHz: &badRate}, "unsupported polling rate"},
+	} {
+		err := dev.WriteProfileEdit(lodTestSector, tc.edit)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: want an error containing %q, got %v", tc.name, tc.want, err)
+		}
+	}
+	if begins, _, _, reads := f.counts(); begins != 0 || reads != 0 {
+		t.Errorf("invalid edit performed IO: begins=%d reads=%d, want 0", begins, reads)
+	}
+}
+
+// TestWriteProfileEditRecoveryRestoresOriginal pins the recoverable-copy
+// contract for the combined edit: when the patched write's verification
+// fails, the original sector is written back from the copy held before the
+// overwrite, and the error says precisely that the recovery succeeded.
+func TestWriteProfileEditRecoveryRestoresOriginal(t *testing.T) {
+	dev, f, done := newLodSectorFake(t)
+	defer done()
+	dev.Timeout = 2 * time.Second
+	orig := lodBaseSector()
+	f.seed(lodTestSector, orig)
+	f.corrupt = func(txn int) bool { return txn == 1 } // corrupt the first write's read-back only
+
+	x := 1600
+	err := dev.WriteProfileEdit(lodTestSector, ProfileEdit{DPIX: &x})
+	if err == nil {
+		t.Fatal("corrupt verification read-back did not surface")
+	}
+	if !strings.Contains(err.Error(), "original sector restored") {
+		t.Errorf("err = %v, want the recovered-original wording", err)
+	}
+	got := f.stored(lodTestSector)
+	if string(got) != string(orig) {
+		t.Errorf("sector after recovery does not match the original")
+	}
+	if begins, _, _, _ := f.counts(); begins != 2 {
+		t.Errorf("begins = %d, want 2 (the failed write plus the recovery write)", begins)
+	}
+}
+
+// TestWriteProfileEditFactoryTailToleranceOnlyWithLOD pins the factory-ROM
+// rule for the combined edit: a 0xFFFF tail is tolerated only when the LOD
+// field is present (the layout gate still runs), and refused otherwise —
+// the read path for name/DPI/rate-only edits demands a computed CRC.
+func TestWriteProfileEditFactoryTailToleranceOnlyWithLOD(t *testing.T) {
+	t.Run("LOD field present: tolerated", func(t *testing.T) {
+		dev, f, done := newLodSectorFake(t)
+		defer done()
+		dev.Timeout = 2 * time.Second
+		orig := lodBaseSector()
+		orig[253], orig[254] = 0xFF, 0xFF
+		f.seed(lodTestSector, orig)
+
+		lod := LODMedium
+		if err := dev.WriteProfileEdit(lodTestSector, ProfileEdit{LOD: &lod}); err != nil {
+			t.Fatalf("factory-tail sector with valid layout and LOD field: %v", err)
+		}
+		got := f.stored(lodTestSector)
+		if got[8] != LODMedium {
+			t.Errorf("record 1 LOD byte = %#02x, want %#02x (Medium)", got[8], LODMedium)
+		}
+		wantCRC := crc16(got[:253])
+		if uint16(got[253])<<8|uint16(got[254]) != wantCRC {
+			t.Errorf("CRC tail = %#04x, want the recomputed %#04x (the 0xFFFF factory tail must not survive the write)", uint16(got[253])<<8|uint16(got[254]), wantCRC)
+		}
+	})
+	t.Run("no LOD field: refused", func(t *testing.T) {
+		dev, f, done := newLodSectorFake(t)
+		defer done()
+		dev.Timeout = 2 * time.Second
+		orig := lodBaseSector()
+		orig[253], orig[254] = 0xFF, 0xFF
+		f.seed(lodTestSector, orig)
+
+		name := "Gaming"
+		err := dev.WriteProfileEdit(lodTestSector, ProfileEdit{Name: &name})
+		if err == nil || !strings.Contains(err.Error(), "CRC mismatch") {
+			t.Fatalf("name-only edit on a factory-tail sector: want CRC mismatch, got %v", err)
+		}
+		if begins, _, _, _ := f.counts(); begins != 0 {
+			t.Errorf("refused edit performed %d begin-writes, want 0", begins)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------

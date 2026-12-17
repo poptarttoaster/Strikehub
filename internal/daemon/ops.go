@@ -677,7 +677,30 @@ func (d *Daemon) applySoftware(dev *hidpp.Device, sw store.Software) error {
 			warns = append(warns, fmt.Sprintf("report rate %d Hz: %v", sw.RateHz, err))
 		}
 	}
-	if err := dev.SetDPI(sw.DPIX, sw.DPIY); err != nil {
+	// The effective gaming surface for the LOD decisions below: the mode the
+	// config carries (the write further down caches exactly this value), else
+	// the cached live surface when a 0x8090 read landed, else unknown. A
+	// device without 0x8090 — or a cache that never filled — stays unknown
+	// and still attempts the LOD write: a sensor without the LOD capability
+	// fails with ErrUnsupported, which stays silent.
+	lodSurface := -1
+	if sw.SurfaceMode != nil {
+		lodSurface = *sw.SurfaceMode
+	} else {
+		d.mu.Lock()
+		if d.surfaceOK {
+			lodSurface = d.liveSurface
+		}
+		d.mu.Unlock()
+	}
+	// The saved LOD rides the DPI fn6 request in the same transaction when the
+	// surface permits it (LOD only applies with Auto or On); Off keeps the
+	// wire layer's carry-the-sensor's-current-value behaviour.
+	var lodRide *int
+	if sw.LOD != nil && lodSurface != hidpp.SurfaceOff {
+		lodRide = sw.LOD
+	}
+	if err := dev.SetDPI(sw.DPIX, sw.DPIY, lodRide); err != nil {
 		warns = append(warns, fmt.Sprintf("DPI %d: %v", sw.DPIX, err))
 	}
 	for b, s := range [2]store.AnalogSet{sw.AnalogL, sw.AnalogR} {
@@ -706,25 +729,12 @@ func (d *Daemon) applySoftware(dev *hidpp.Device, sw store.Software) error {
 	// Auto or On (og.md), so with the effective surface Off the write is
 	// deferred like the rate ceiling: retrying the same write on the same
 	// connection cannot succeed, and the rest of the settings still get
-	// written first. The effective surface is the mode just written (the
-	// verified block above cached it) when the config carries one;
-	// otherwise the cached live surface decides, and an unknown surface (a
-	// device without 0x8090, or a cache that never filled) still attempts
-	// the write — a sensor without the LOD capability fails with
-	// ErrUnsupported, which stays silent.
+	// written first. The effective surface (lodSurface, computed above)
+	// decides; when it permits, the verified write below applies the LOD on
+	// top of the fn6 ride the DPI write already carried.
 	lodDeferred := false
 	if sw.LOD != nil {
-		surface := -1
-		if sw.SurfaceMode != nil {
-			surface = *sw.SurfaceMode
-		} else {
-			d.mu.Lock()
-			if d.surfaceOK {
-				surface = d.liveSurface
-			}
-			d.mu.Unlock()
-		}
-		if surface == hidpp.SurfaceOff {
+		if lodSurface == hidpp.SurfaceOff {
 			lodDeferred = true
 		} else if err := dev.SetLOD(*sw.LOD); err != nil {
 			if !errors.Is(err, hidpp.ErrUnsupported) {
@@ -1149,6 +1159,16 @@ func (d *Daemon) setDPI(x, y int) error {
 	}
 	d.mu.Lock()
 	d.cfg.Software.DPIX, d.cfg.Software.DPIY = x, y
+	// The saved LOD rides the same fn6 request when set and the surface is
+	// not known to be Off (LOD only applies with Auto or On — the same gate
+	// as setLOD). An unknown surface still rides: the sensor's LOD
+	// capability check lives in the wire layer. nil keeps the wire layer's
+	// carry-the-sensor's-current-value behaviour.
+	var lodRide *int
+	if l := d.cfg.Software.LOD; l != nil && !(d.connected && d.surfaceOK && d.liveSurface == hidpp.SurfaceOff) {
+		v := *l
+		lodRide = &v
+	}
 	err := store.SaveConfig(d.cfg)
 	d.mu.Unlock()
 	if err != nil {
@@ -1157,7 +1177,7 @@ func (d *Daemon) setDPI(x, y int) error {
 
 	d.resetPending()
 	err = d.withDevice(func(dev *hidpp.Device) error {
-		if err := dev.SetDPI(x, y); err != nil {
+		if err := dev.SetDPI(x, y, lodRide); err != nil {
 			return err
 		}
 		// A setter acknowledgement alone is not confirmation: compare the
@@ -1286,7 +1306,22 @@ func (d *Daemon) setGamingSurface(mode int) error {
 		// snapshot is honest immediately, before the next live poll.
 		d.mu.Lock()
 		d.liveSurface, d.surfaceOK = mode, true
+		lod := d.cfg.Software.LOD
 		d.mu.Unlock()
+		// Re-apply the saved lift-off distance in the same session: the LOD
+		// write only takes effect while the gaming surface is Auto or On, so
+		// a preference stored while the surface was Off (setLOD defers it)
+		// would otherwise sit unapplied until the next connect. Re-issue it
+		// here whenever the new mode permits. A failed LOD write is recorded
+		// for retry but never fails the surface change, which landed and
+		// verified; an absent LOD capability stays silent (ErrUnsupported
+		// discipline, like every other setter). This runs inline — routing
+		// through d.setLOD would reacquire txnMu recursively.
+		if mode != hidpp.SurfaceOff && lod != nil {
+			if err := dev.SetLOD(*lod); err != nil && !errors.Is(err, hidpp.ErrUnsupported) {
+				d.notePendingFailure(fmt.Sprintf("lift-off distance %s: %v", hidpp.LODName(*lod), err))
+			}
+		}
 		return nil
 	})
 	if errors.Is(err, ErrNotConnected) {
@@ -1553,80 +1588,89 @@ func (d *Daemon) writeProfile(slot int, patch profilePatch) error {
 		return err
 	}
 
-	// Pure validation that does not need the device.
+	// Pure validation that does not need the device: only explicitly
+	// patched fields are checked (an unpatched axis keeps the sector's
+	// stored value, valid from when it was stored).
 	if patch.Name != nil {
 		if r := []rune(*patch.Name); len(r) > 24 {
 			return fmt.Errorf("profile name too long (%d runes, max 24)", len(r))
 		}
 	}
-	resX, resY, haveRes := 0, 0, false
-	if patch.DPIX != nil || patch.DPIY != nil {
-		d.mu.Lock()
-		var cur ProfileView
-		for _, p := range d.profiles {
-			if p.Index == slot {
-				cur = ProfileView{DPIX: p.DPIX, DPIY: p.DPIY}
-			}
-		}
-		d.mu.Unlock()
-		resX, resY = cur.DPIX, cur.DPIY
-		if patch.DPIX != nil {
-			resX = *patch.DPIX
-		}
-		if patch.DPIY != nil {
-			resY = *patch.DPIY
-		}
-		if resX < 100 || resX > hidpp.MaxDPI || resY < 100 || resY > hidpp.MaxDPI {
-			return fmt.Errorf("DPI out of range 100..%d", hidpp.MaxDPI)
-		}
-		haveRes = true
+	if patch.DPIX != nil && (*patch.DPIX < 100 || *patch.DPIX > hidpp.MaxDPI) {
+		return fmt.Errorf("DPI out of range 100..%d", hidpp.MaxDPI)
 	}
-	// Pure validation that does not need the device: the LOD level. The
-	// layout/stage-mapping evidence gate lives in hidpp.WriteProfileLOD —
-	// a sector that does not exhibit the established extended-DPI layout is
-	// refused there with the exact missing evidence and zero writes.
+	if patch.DPIY != nil && (*patch.DPIY < 100 || *patch.DPIY > hidpp.MaxDPI) {
+		return fmt.Errorf("DPI out of range 100..%d", hidpp.MaxDPI)
+	}
 	if patch.LOD != nil {
 		if *patch.LOD < hidpp.LODLow || *patch.LOD > hidpp.LODHigh {
 			return fmt.Errorf("lift-off distance must be %d (Low), %d (Medium) or %d (High)", hidpp.LODLow, hidpp.LODMedium, hidpp.LODHigh)
 		}
 	}
+	if patch.RateHz != nil && !hidpp.ProfileRateSupported(*patch.RateHz) {
+		return fmt.Errorf("unsupported polling rate %d Hz", *patch.RateHz)
+	}
 
 	// All writes in one device session: the profile cannot be left
 	// half-written by a device swap, and the cached-list refresh rides the
-	// same handle.
+	// same handle. Order matters: the LOD evidence gate runs before any
+	// device write — the control-sector enabled flag included — so a sector
+	// that cannot take the requested LOD is refused with zero writes.
 	if err := d.withDevice(func(dev *hidpp.Device) error {
-		if patch.Name != nil {
-			if err := dev.SetProfileName(sector, *patch.Name); err != nil {
-				return fmt.Errorf("set name: %w", err)
+		if patch.LOD != nil {
+			if err := dev.VerifyProfileLOD(sector, *patch.LOD); err != nil {
+				return fmt.Errorf("set lift-off distance: %w", err)
 			}
 		}
+		enabledDone := false
 		if patch.Enabled != nil {
 			if err := dev.SetProfileEnabled(slot, *patch.Enabled); err != nil {
 				return fmt.Errorf("set enabled: %w", err)
 			}
+			enabledDone = true
 		}
-		if haveRes {
-			if err := dev.WriteProfileResolution(sector, resX, resY); err != nil {
-				return fmt.Errorf("set resolution: %w", err)
+		// Every same-sector field in one read-modify-write: one flash
+		// transaction instead of one per field.
+		var editErr error
+		if patch.Name != nil || patch.DPIX != nil || patch.DPIY != nil || patch.LOD != nil || patch.RateHz != nil {
+			edit := hidpp.ProfileEdit{
+				Name:   patch.Name,
+				DPIX:   patch.DPIX,
+				DPIY:   patch.DPIY,
+				LOD:    patch.LOD,
+				RateHz: patch.RateHz,
+			}
+			if err := dev.WriteProfileEdit(sector, edit); err != nil {
+				if enabledDone {
+					// The enabled flag lives in the control sector and
+					// already landed: report the partial outcome
+					// precisely instead of pretending nothing changed.
+					editErr = fmt.Errorf("profile edit failed after the enabled flag was set: %w", err)
+				} else {
+					editErr = err
+				}
 			}
 		}
-		if patch.LOD != nil {
-			if err := dev.WriteProfileLOD(sector, *patch.LOD); err != nil {
-				return fmt.Errorf("set lift-off distance: %w", err)
+		// A rate edit bounces the profile through another enabled slot so
+		// the firmware reloads its rate. The bounce runs whenever a rate
+		// was requested — even when the rate byte itself did not change,
+		// because the switch is what makes the rate take effect — but only
+		// after the sector edit landed.
+		if patch.RateHz != nil && editErr == nil {
+			if err := dev.ReloadProfile(sector); err != nil {
+				editErr = fmt.Errorf("reload profile after rate edit: %w", err)
 			}
 		}
-		if patch.RateHz != nil {
-			if err := dev.SetProfileReportRateHz(sector, *patch.RateHz); err != nil {
-				return fmt.Errorf("set report rate: %w", err)
-			}
-		}
-		// Refresh the cached profile list (names/rates/enabled flags changed).
+		// Refresh the cached profile list (names/rates/enabled flags may
+		// have changed) — even when a write in this session failed: the
+		// enabled flag may have landed before the sector edit failed, and
+		// the cache must reflect what the device actually holds.
 		if ps, err := dev.Profiles(); err == nil {
 			d.mu.Lock()
 			d.profiles = ps
 			d.mu.Unlock()
 		}
-		return nil
+		return editErr
 	}); err != nil {
 		return err
 	}

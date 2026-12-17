@@ -432,7 +432,18 @@ func (d *Device) sensorCaps(idx byte) (dpiY, lod bool, err error) {
 // write the value is read back (fn5) and the write retried once on mismatch;
 // a readback that fails after the ack is treated as applied (the link may
 // briefly resynchronise). The classic feature (0x2201) set is fn3 with X only.
-func (d *Device) SetDPI(x, y int) error {
+//
+// lod carries the lift-off distance the caller wants applied in the same fn6
+// request: set to a level (1..3) it rides the write and the stale fn5
+// carry-read is skipped; nil keeps the sensor's current LOD (the fn5
+// carry-through). When the LOD capability bit is clear the byte is 0 and lod
+// is ignored — the DPI still applies. An explicit lod outside 1..3 is
+// refused at entry, before any IO. The classic feature carries no LOD byte:
+// lod is ignored there too.
+func (d *Device) SetDPI(x, y int, lod *int) error {
+	if lod != nil && (*lod < LODLow || *lod > LODHigh) {
+		return fmt.Errorf("lift-off distance %d out of range (%d = Low, %d = Medium, %d = High)", *lod, LODLow, LODMedium, LODHigh)
+	}
 	idx, ext, err := d.dpiFeature()
 	if err != nil {
 		return err
@@ -445,16 +456,20 @@ func (d *Device) SetDPI(x, y int) error {
 	if err != nil {
 		return err
 	}
-	lod := byte(0)
+	lodByte := byte(0)
 	if lodCap {
-		p, err := d.Call(idx, 0x05, 0x00)
-		if err != nil {
-			return err
+		if lod != nil {
+			lodByte = byte(*lod) // apply the requested LOD with this DPI write
+		} else {
+			p, err := d.Call(idx, 0x05, 0x00)
+			if err != nil {
+				return err
+			}
+			if len(p) < 10 {
+				return ErrShortRead
+			}
+			lodByte = p[9] // keep the sensor's current lift-off distance
 		}
-		if len(p) < 10 {
-			return ErrShortRead
-		}
-		lod = p[9] // keep the sensor's current lift-off distance
 	}
 	yArg := 0
 	if dpiY {
@@ -462,7 +477,7 @@ func (d *Device) SetDPI(x, y int) error {
 	}
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
-		if _, err := d.Call(idx, 0x06, 0x00, byte(x>>8), byte(x&0xFF), byte(yArg>>8), byte(yArg&0xFF), lod); err != nil {
+		if _, err := d.Call(idx, 0x06, 0x00, byte(x>>8), byte(x&0xFF), byte(yArg>>8), byte(yArg&0xFF), lodByte); err != nil {
 			return err
 		}
 		time.Sleep(150 * time.Millisecond)

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"strings"
@@ -86,9 +87,10 @@ func diskLOD(t *testing.T) (int, bool) {
 	return *cfg.Software.LOD, true
 }
 
-// lodWriteCount counts the fn6 records whose LOD byte equals lod. SetDPI
-// rides the same fn6 (carrying the sensor's current LOD byte through), so
-// the byte is what tells a lift-off-distance write apart from a DPI write.
+// lodWriteCount counts the fn6 records whose LOD byte equals lod. The DPI
+// write rides fn6 too — carrying the saved LOD when the surface permits,
+// the sensor's current byte otherwise — so the byte is what tells a
+// lift-off-distance write apart from a DPI write.
 func lodWriteCount(fm *fakeApplyMouse, lod byte) int {
 	fm.mu.Lock()
 	defer fm.mu.Unlock()
@@ -461,8 +463,10 @@ func TestApplySoftwareLOD(t *testing.T) {
 			lodByte, hwX, hwY := fm.lodByte, fm.hwDPI, fm.hwDPIY
 			fm.mu.Unlock()
 
-			// Exactly one fn6 carries the High byte, and it carries the
-			// configured DPI unchanged — the LOD write must not disturb it.
+			// Two fn6 records carry the High byte: the DPI write rides the
+			// saved LOD in the same request, and the verified SetLOD write
+			// follows. Both carry the configured DPI unchanged — the LOD
+			// write must not disturb it.
 			var lodWrites int
 			for _, w := range writes {
 				if len(w) < 6 { // padded long-report tail; prefix is meaningful
@@ -476,8 +480,8 @@ func TestApplySoftwareLOD(t *testing.T) {
 					}
 				}
 			}
-			if lodWrites != 1 {
-				t.Errorf("want exactly one LOD-High fn6 write, got %d: % x", lodWrites, writes)
+			if lodWrites != 2 {
+				t.Errorf("want the LOD-High fn6 ride plus the verified write, got %d: % x", lodWrites, writes)
 			}
 			if lodByte != hidpp.LODHigh || hwX != 800 || hwY != 600 {
 				t.Errorf("device state = LOD %d, DPI %d/%d; want High, 800/600", lodByte, hwX, hwY)
@@ -530,8 +534,8 @@ func TestApplySoftwareLOD(t *testing.T) {
 		if err != nil || warn != "" {
 			t.Fatalf("re-apply with surface Auto must be clean: warn=%q err=%v", warn, err)
 		}
-		if lodWriteCount(fm, hidpp.LODHigh) != 1 {
-			t.Error("surface-Auto re-apply must write the deferred LOD exactly once")
+		if lodWriteCount(fm, hidpp.LODHigh) != 2 {
+			t.Error("surface-Auto re-apply must write the deferred LOD (the DPI ride plus the verified write)")
 		}
 		d.mu.Lock()
 		pending = d.pending
@@ -594,8 +598,8 @@ func TestApplySoftwareLOD(t *testing.T) {
 		if err != nil || warn != "" {
 			t.Fatalf("apply must be clean: warn=%q err=%v", warn, err)
 		}
-		if n := lodWriteCount(fm, hidpp.LODHigh); n != 1 {
-			t.Errorf("unknown surface must attempt the LOD write, got %d writes with the High byte", n)
+		if n := lodWriteCount(fm, hidpp.LODHigh); n != 2 {
+			t.Errorf("unknown surface must attempt the LOD write (ride + verified write), got %d writes with the High byte", n)
 		}
 	})
 
@@ -630,6 +634,100 @@ func TestApplySoftwareLOD(t *testing.T) {
 		fm.mu.Unlock()
 		if hz != 500 {
 			t.Errorf("deferred rate write reached the wire: device rate = %d Hz", hz)
+		}
+	})
+}
+
+// TestSetDPILodRide pins the live setter's saved-LOD ride: the fn6 DPI
+// request carries the saved LOD in the same transaction when the surface
+// permits; a surface known Off keeps the carry-the-sensor's-current-value
+// behaviour; and an unset preference never rides.
+func TestSetDPILodRide(t *testing.T) {
+	t.Run("saved LOD rides the DPI write", func(t *testing.T) {
+		d, fm, done := lodApplyFake(t)
+		defer done()
+
+		lod := hidpp.LODHigh
+		gamingConfig(d, func(sw *store.Software) { sw.LOD = &lod })
+
+		if err := d.setDPI(1600, 1200); err != nil {
+			t.Fatalf("setDPI: %v", err)
+		}
+
+		// The surface starts unknown (no 0x8090 read landed): the ride is
+		// attempted. The single fn6 write carries the saved High together
+		// with the new DPI — the setter has no separate verified write.
+		if n := lodWriteCount(fm, hidpp.LODHigh); n != 1 {
+			t.Errorf("saved LOD must ride the DPI fn6 write, got %d writes with the High byte", n)
+		}
+		fm.mu.Lock()
+		writes := append([][]byte(nil), fm.lodWrites...)
+		lodByte, hwX, hwY := fm.lodByte, fm.hwDPI, fm.hwDPIY
+		fm.mu.Unlock()
+		if len(writes) != 1 {
+			t.Fatalf("fn6 writes = %d, want 1: % x", len(writes), writes)
+		}
+		w := writes[0]
+		if len(w) < 6 || w[5] != hidpp.LODHigh {
+			t.Errorf("fn6 LOD byte = %d, want High riding the DPI write: % x", w[5], w)
+		}
+		if x, y := int(w[1])<<8|int(w[2]), int(w[3])<<8|int(w[4]); x != 1600 || y != 1200 {
+			t.Errorf("fn6 carried DPI %d/%d, want the requested 1600/1200", x, y)
+		}
+		if lodByte != hidpp.LODHigh || hwX != 1600 || hwY != 1200 {
+			t.Errorf("device state = LOD %d, DPI %d/%d; want High, 1600/1200", lodByte, hwX, hwY)
+		}
+	})
+
+	t.Run("surface Off keeps the carry behaviour", func(t *testing.T) {
+		d, fm, done := lodApplyFake(t)
+		defer done()
+
+		lod := hidpp.LODHigh
+		gamingConfig(d, func(sw *store.Software) { sw.LOD = &lod })
+		d.mu.Lock()
+		d.surfaceOK, d.liveSurface = true, hidpp.SurfaceOff
+		d.mu.Unlock()
+		// The fake sensor starts at Medium (lodApplyFake's seed).
+
+		if err := d.setDPI(1600, 1200); err != nil {
+			t.Fatalf("setDPI: %v", err)
+		}
+
+		// A surface known Off does not ride the saved LOD: fn6 carries the
+		// sensor's current byte through, unchanged.
+		if n := lodWriteCount(fm, hidpp.LODHigh); n != 0 {
+			t.Errorf("surface Off must not ride the saved LOD, got %d writes with the High byte", n)
+		}
+		fm.mu.Lock()
+		writes := append([][]byte(nil), fm.lodWrites...)
+		fm.mu.Unlock()
+		if len(writes) != 1 || len(writes[0]) < 6 || writes[0][5] != hidpp.LODMedium {
+			t.Errorf("fn6 must carry the sensor's Medium through: % x", writes)
+		}
+	})
+
+	t.Run("unset LOD never rides", func(t *testing.T) {
+		d, fm, done := lodApplyFake(t)
+		defer done()
+
+		gamingConfig(d, nil) // LOD stays nil: never configured
+		d.mu.Lock()
+		d.surfaceOK, d.liveSurface = true, hidpp.SurfaceAuto
+		d.mu.Unlock()
+
+		if err := d.setDPI(1600, 1200); err != nil {
+			t.Fatalf("setDPI: %v", err)
+		}
+
+		if n := lodWriteCount(fm, hidpp.LODHigh); n != 0 {
+			t.Errorf("unset LOD must not reach the wire, got %d writes with the High byte", n)
+		}
+		fm.mu.Lock()
+		writes := append([][]byte(nil), fm.lodWrites...)
+		fm.mu.Unlock()
+		if len(writes) != 1 || len(writes[0]) < 6 || writes[0][5] != hidpp.LODMedium {
+			t.Errorf("nil-LOD setter must carry the sensor's Medium through: % x", writes)
 		}
 	})
 }
@@ -672,8 +770,8 @@ func TestReconnectReappliesLOD(t *testing.T) {
 	if pending || why != "" {
 		t.Errorf("first connect left pending: pending=%v why=%q", pending, why)
 	}
-	if n := lodWriteCount(fm1, hidpp.LODHigh); n != 1 {
-		t.Errorf("first connect must re-apply LOD High, got %d writes with the High byte", n)
+	if n := lodWriteCount(fm1, hidpp.LODHigh); n != 2 {
+		t.Errorf("first connect must re-apply LOD High (ride + verified write), got %d writes with the High byte", n)
 	}
 	fm1.mu.Lock()
 	lodByte := fm1.lodByte
@@ -703,8 +801,8 @@ func TestReconnectReappliesLOD(t *testing.T) {
 	if pending || why != "" {
 		t.Errorf("reconnect left pending: pending=%v why=%q", pending, why)
 	}
-	if n := lodWriteCount(fm2, hidpp.LODHigh); n != 1 {
-		t.Errorf("reconnect must re-apply LOD High, got %d writes with the High byte", n)
+	if n := lodWriteCount(fm2, hidpp.LODHigh); n != 2 {
+		t.Errorf("reconnect must re-apply LOD High (ride + verified write), got %d writes with the High byte", n)
 	}
 	fm2.mu.Lock()
 	lodByte = fm2.lodByte
@@ -816,4 +914,117 @@ func mentionsLOD(v verifyVerdict) bool {
 		}
 	}
 	return false
+}
+
+// TestSetLODHandlerRejectsMalformed pins the API-layer gate (review finding
+// 4): a request that does not carry an explicit lod level — missing field,
+// null, empty body, wrong type — is refused without touching the config,
+// and an out-of-range level is refused by the setter without changing the
+// stored preference. The old handler decoded lod into a plain int, so a
+// missing field silently meant 0 = "do not set" and wiped the preference.
+func TestSetLODHandlerRejectsMalformed(t *testing.T) {
+	d, fm, done := lodApplyFake(t)
+	defer done()
+
+	// Establish a preference first: the refusals must leave it untouched.
+	if err := d.setLOD(hidpp.LODMedium); err != nil {
+		t.Fatalf("setLOD(Medium): %v", err)
+	}
+	fm.mu.Lock()
+	fm.lodWrites = fm.lodWrites[:0] // count only the refusals' traffic
+	fm.mu.Unlock()
+
+	refusals := []struct {
+		name   string
+		params json.RawMessage
+	}{
+		{"missing field", json.RawMessage(`{}`)},
+		{"null level", json.RawMessage(`{"lod":null}`)},
+		{"empty body", nil},
+		{"wrong type", json.RawMessage(`{"lod":"high"}`)},
+		{"out of range high", json.RawMessage(`{"lod":4}`)},
+		{"out of range negative", json.RawMessage(`{"lod":-1}`)},
+	}
+	for _, r := range refusals {
+		t.Run(r.name, func(t *testing.T) {
+			if _, err := d.Handle("SetLOD", r.params); err == nil {
+				t.Fatal("malformed SetLOD request must be refused")
+			}
+		})
+	}
+
+	// The preference survived every refusal, in memory and on disk.
+	d.mu.Lock()
+	saved := d.cfg.Software.LOD
+	d.mu.Unlock()
+	if saved == nil || *saved != hidpp.LODMedium {
+		t.Errorf("config LOD = %+v, want Medium untouched", saved)
+	}
+	if got, ok := diskLOD(t); !ok || got != hidpp.LODMedium {
+		t.Errorf("disk LOD = (%d, %v), want (Medium, true) untouched", got, ok)
+	}
+	fm.mu.Lock()
+	writes := append([][]byte(nil), fm.lodWrites...)
+	fm.mu.Unlock()
+	if len(writes) != 0 {
+		t.Errorf("refused requests reached the wire: % x", writes)
+	}
+}
+
+// TestSetLODHandlerAcceptsLevels pins the API layer's happy path: an
+// explicit level 1..3 reaches the setter (preference stored, verified wire
+// write), and 0 remains the explicit "do not set" clear — config-only, no
+// mouse write, device LOD untouched.
+func TestSetLODHandlerAcceptsLevels(t *testing.T) {
+	t.Run("explicit level writes", func(t *testing.T) {
+		d, fm, done := lodApplyFake(t)
+		defer done()
+
+		if _, err := d.Handle("SetLOD", json.RawMessage(`{"lod":3}`)); err != nil {
+			t.Fatalf("SetLOD High: %v", err)
+		}
+		if got, ok := diskLOD(t); !ok || got != hidpp.LODHigh {
+			t.Errorf("disk LOD = (%d, %v), want (High, true)", got, ok)
+		}
+		if n := lodWriteCount(fm, hidpp.LODHigh); n != 1 {
+			t.Errorf("want one fn6 write with the High byte, got %d", n)
+		}
+		d.mu.Lock()
+		pending, why := d.pending, d.pendingWhy
+		d.mu.Unlock()
+		if pending || why != "" {
+			t.Errorf("confirmed handler write left pending: pending=%v why=%q", pending, why)
+		}
+	})
+
+	t.Run("zero clears without a mouse write", func(t *testing.T) {
+		d, fm, done := lodApplyFake(t)
+		defer done()
+
+		// Seed the preference through the handler, then clear it through
+		// the handler: the clear is config-only.
+		if _, err := d.Handle("SetLOD", json.RawMessage(`{"lod":2}`)); err != nil {
+			t.Fatalf("SetLOD Medium: %v", err)
+		}
+		fm.mu.Lock()
+		fm.lodWrites = fm.lodWrites[:0] // count only the clear's traffic
+		fm.mu.Unlock()
+
+		if _, err := d.Handle("SetLOD", json.RawMessage(`{"lod":0}`)); err != nil {
+			t.Fatalf("SetLOD clear: %v", err)
+		}
+		if got, ok := diskLOD(t); ok {
+			t.Errorf("clear left LOD=%d on disk, want the preference removed", got)
+		}
+		fm.mu.Lock()
+		writes := append([][]byte(nil), fm.lodWrites...)
+		lodByte := fm.lodByte
+		fm.mu.Unlock()
+		if len(writes) != 0 {
+			t.Errorf("clear wrote to the wire: % x", writes)
+		}
+		if lodByte != hidpp.LODMedium {
+			t.Errorf("device LOD = %d, want it untouched at Medium", lodByte)
+		}
+	})
 }

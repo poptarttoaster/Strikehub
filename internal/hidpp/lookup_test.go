@@ -343,7 +343,7 @@ func TestDPITransientLookupIsNotUnsupported(t *testing.T) {
 		if _, _, _, err := dev.CurrentDPIXY(); !errors.Is(err, ErrTimeout) {
 			t.Errorf("CurrentDPIXY: want ErrTimeout, got %v", err)
 		}
-		if err := dev.SetDPI(800, 800); !errors.Is(err, ErrTimeout) {
+		if err := dev.SetDPI(800, 800, nil); !errors.Is(err, ErrTimeout) {
 			t.Errorf("SetDPI: want ErrTimeout, got %v", err)
 		}
 	})

@@ -254,6 +254,31 @@ func (d *Device) readSectorChecked(idx byte, sector, size int) ([]byte, error) {
 	return nil, err
 }
 
+// readSectorEditable reads a sector for editing and reports whether the
+// sector carries the factory-ROM 0xFFFF tail instead of a computed CRC.
+// With tolerateFactory set, a 0xFFFF tail is accepted rather than treated
+// as corruption (og.md: a factory sector "must not be rejected solely for
+// that reason"); any other CRC mismatch is corruption and is refused. The
+// flag tells callers the fallback was used so they can annotate the exact
+// missing evidence when a later gate fails.
+func (d *Device) readSectorEditable(idx byte, sector, size int, tolerateFactory bool) ([]byte, bool, error) {
+	raw, err := d.readSectorChecked(idx, sector, size)
+	if err == nil {
+		return raw, false, nil
+	}
+	if !tolerateFactory {
+		return nil, false, err
+	}
+	r, rerr := d.readSector(idx, sector, size)
+	if rerr != nil {
+		return nil, false, err
+	}
+	if len(r) < 2 || r[len(r)-2] != 0xFF || r[len(r)-1] != 0xFF {
+		return nil, false, err // a genuine CRC mismatch: corruption, never patched
+	}
+	return r, true, nil
+}
+
 // VerifySectorCRC checks that a sector payload's trailing CRC-16 matches the
 // payload itself — i.e. the bytes were not corrupted after the sector was
 // read or exported. Restore and import verify a payload's original CRC
@@ -668,17 +693,9 @@ func (d *Device) WriteProfileLOD(sector int, lod int) error {
 	if info.SectorSize < 64 {
 		return fmt.Errorf("implausible sector size %d (device busy?) — retry", info.SectorSize)
 	}
-	orig, err := d.readSectorChecked(idx, sector, info.SectorSize)
-	factoryTail := false
+	orig, factoryTail, err := d.readSectorEditable(idx, sector, info.SectorSize, true)
 	if err != nil {
-		r, rerr := d.readSector(idx, sector, info.SectorSize)
-		if rerr != nil {
-			return err
-		}
-		if len(r) < 2 || r[len(r)-2] != 0xFF || r[len(r)-1] != 0xFF {
-			return err // a genuine CRC mismatch: corruption, never patched
-		}
-		orig, factoryTail = r, true
+		return err
 	}
 	cp, err := lodPatchSector(orig, lod)
 	if err != nil {
@@ -701,6 +718,185 @@ func (d *Device) WriteProfileLOD(sector int, lod int) error {
 			return fmt.Errorf("write lift-off distance: %v; recovery write of the original sector also failed (%v) — the sector may be inconsistent, restore it from a backup", err, rerr)
 		}
 		return fmt.Errorf("write lift-off distance: %v; original sector restored from the recoverable copy", err)
+	}
+	return nil
+}
+
+// VerifyProfileLOD checks that the requested lift-off distance is applicable
+// to a profile sector before any device write happens: the range gate, the
+// sector read with the factory-ROM tail tolerance, and the layout /
+// stage-mapping evidence gate (lodPatchSector) — exactly the checks
+// WriteProfileLOD performs before touching flash. It performs zero writes,
+// so a caller may run it ahead of unrelated sector writes (e.g. the
+// control-sector enabled flag) and have a whole edit refused before the
+// device changes anything.
+func (d *Device) VerifyProfileLOD(sector, lod int) error {
+	if lod < LODLow || lod > LODHigh {
+		return fmt.Errorf("lift-off distance must be %d (Low), %d (Medium) or %d (High)", LODLow, LODMedium, LODHigh)
+	}
+	idx, err := d.onboardIndex()
+	if err != nil {
+		return err
+	}
+	info, err := d.ProfileInfo()
+	if err != nil {
+		return err
+	}
+	if info.SectorSize < 64 {
+		return fmt.Errorf("implausible sector size %d (device busy?) — retry", info.SectorSize)
+	}
+	orig, factoryTail, err := d.readSectorEditable(idx, sector, info.SectorSize, true)
+	if err != nil {
+		return err
+	}
+	if _, err := lodPatchSector(orig, lod); err != nil {
+		if factoryTail {
+			return fmt.Errorf("%w (sector carries the factory-ROM 0xFFFF tail; og.md tolerates it, but the layout evidence above is still required)", err)
+		}
+		return err
+	}
+	return nil
+}
+
+// ProfileEdit is one combined onboard-profile edit of a single sector: every
+// field is a pointer, nil meaning "leave this field alone". The same-sector
+// fields (name, per-axis DPI, lift-off distance, report rate) are applied in
+// one read-modify-write; the enabled flag lives in the control sector and is
+// the caller's business (SetProfileEnabled).
+type ProfileEdit struct {
+	Name   *string
+	DPIX   *int
+	DPIY   *int
+	LOD    *int
+	RateHz *int
+}
+
+// ProfileRateSupported reports whether hz is one of the polling rates the
+// profile sector layout can encode (rateByteForHz). Pure — for callers that
+// validate before touching the device.
+func ProfileRateSupported(hz int) bool {
+	_, ok := rateByteForHz(hz)
+	return ok
+}
+
+// WriteProfileEdit applies every present field of edit to one profile sector
+// in a single read-modify-write: the name (UTF-16LE at bytes 160..207), the
+// per-axis DPI words of record 1 (the stage DecodeProfile exposes as
+// DPIX/DPIY), record 1's lift-off-distance byte, and the report-rate byte at
+// raw[0]. Unset fields keep the sector's stored values, and a patch that
+// changes nothing skips the flash write (onboard memory has finite wear
+// cycles), matching patchProfileSector and WriteProfileLOD.
+//
+// The lift-off-distance field runs the same evidence gates as
+// WriteProfileLOD (layout, stage mapping, decoded-profile consistency) on
+// the DPI-patched copy, so a combined edit is refused — with the exact
+// missing evidence and zero writes — when the sector does not exhibit the
+// established extended-DPI layout. A factory-ROM sector whose stored tail is
+// 0xFFFF is tolerated per og.md, but only when the LOD field is present and
+// only with the layout gate still passing; every other CRC mismatch is
+// corruption and is refused. Recovery works like WriteProfileLOD: the
+// original sector is held as a recoverable copy before the overwrite and
+// written back if the write or its verification fails, and the error says
+// precisely whether that recovery succeeded.
+func (d *Device) WriteProfileEdit(sector int, edit ProfileEdit) error {
+	// Pure validation first: refuse before any IO.
+	if edit.Name != nil {
+		if r := []rune(*edit.Name); len(r) > 24 {
+			return fmt.Errorf("profile name too long (%d runes, max 24)", len(r))
+		}
+	}
+	if edit.DPIX != nil && (*edit.DPIX < 100 || *edit.DPIX > MaxDPI) {
+		return fmt.Errorf("DPI must be 100..%d", MaxDPI)
+	}
+	if edit.DPIY != nil && (*edit.DPIY < 100 || *edit.DPIY > MaxDPI) {
+		return fmt.Errorf("DPI must be 100..%d", MaxDPI)
+	}
+	if edit.LOD != nil && (*edit.LOD < LODLow || *edit.LOD > LODHigh) {
+		return fmt.Errorf("lift-off distance must be %d (Low), %d (Medium) or %d (High)", LODLow, LODMedium, LODHigh)
+	}
+	rateByte := byte(0)
+	if edit.RateHz != nil {
+		v, ok := rateByteForHz(*edit.RateHz)
+		if !ok {
+			return fmt.Errorf("unsupported polling rate %d Hz", *edit.RateHz)
+		}
+		rateByte = v
+	}
+
+	idx, err := d.onboardIndex()
+	if err != nil {
+		return err
+	}
+	info, err := d.ProfileInfo()
+	if err != nil {
+		return err
+	}
+	if info.SectorSize < 64 {
+		return fmt.Errorf("implausible sector size %d (device busy?) — retry", info.SectorSize)
+	}
+	// The factory-tail tolerance applies only when the LOD field is present:
+	// the LOD evidence gate is the only check that runs on the raw sector
+	// bytes; the other fields do not need the layout established.
+	orig, factoryTail, err := d.readSectorEditable(idx, sector, info.SectorSize, edit.LOD != nil)
+	if err != nil {
+		return err
+	}
+	cp := append([]byte(nil), orig...)
+	if edit.Name != nil {
+		if len(cp) < 208 {
+			return fmt.Errorf("sector too small for name field")
+		}
+		region := cp[160:208] // 48 bytes = 24 UTF-16LE code units
+		for i := range region {
+			region[i] = 0x00
+		}
+		for i, r := range []rune(*edit.Name) {
+			if i >= 24 {
+				break
+			}
+			region[i*2] = byte(r)
+			region[i*2+1] = byte(r >> 8)
+		}
+	}
+	// Per-axis DPI words: an unset axis keeps the sector's stored value.
+	if edit.DPIX != nil {
+		x := *edit.DPIX
+		cp[3+dpiXSlot*2] = byte(x & 0xFF)
+		cp[4+dpiXSlot*2] = byte(x >> 8)
+	}
+	if edit.DPIY != nil {
+		y := *edit.DPIY
+		cp[3+dpiYSlot*2] = byte(y & 0xFF)
+		cp[4+dpiYSlot*2] = byte(y >> 8)
+	}
+	// The LOD gate runs on the DPI-patched copy: record 1's X/Y words and
+	// the decoded profile must agree after the DPI patch, which is exactly
+	// the state the write will commit.
+	if edit.LOD != nil {
+		patched, err := lodPatchSector(cp, *edit.LOD)
+		if err != nil {
+			if factoryTail {
+				return fmt.Errorf("%w (sector carries the factory-ROM 0xFFFF tail; og.md tolerates it, but the layout evidence above is still required)", err)
+			}
+			return err
+		}
+		cp = patched
+	}
+	if edit.RateHz != nil {
+		cp[0] = rateByte
+	}
+	if bytes.Equal(cp, orig) {
+		return nil // nothing changed: skip the flash write (wear)
+	}
+	if err := d.writeSector(idx, sector, cp); err != nil {
+		// The overwrite failed or its verification did not confirm. The
+		// recoverable copy held before the overwrite is written back so
+		// the profile returns to its pre-edit state; the outcome is
+		// reported precisely.
+		if rerr := d.writeSector(idx, sector, append([]byte(nil), orig...)); rerr != nil {
+			return fmt.Errorf("write profile edit: %v; recovery write of the original sector also failed (%v) — the sector may be inconsistent, restore it from a backup", err, rerr)
+		}
+		return fmt.Errorf("write profile edit: %v; original sector restored from the recoverable copy", err)
 	}
 	return nil
 }

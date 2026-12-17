@@ -699,3 +699,209 @@ func TestVerifySurfaceNilNotChecked(t *testing.T) {
 		t.Errorf("nil SurfaceMode must leave every bucket empty: %+v", v)
 	}
 }
+
+// TestSetGamingSurfaceReappliesSavedLOD pins the same-session LOD re-apply
+// (review finding 3): the LOD write only takes effect while the gaming
+// surface is Auto or On, so a preference stored while the surface was Off
+// — deferred by setLOD — would otherwise sit unapplied until the next
+// connect. Flipping the surface back to Auto or On re-issues the saved LOD
+// in the same session; Off keeps it deferred; an unset preference stays a
+// no-op; a failed LOD write is recorded for retry without failing the
+// surface change. The re-apply runs inline in the setter's device callback,
+// never through d.setLOD (which would reacquire txnMu recursively).
+func TestSetGamingSurfaceReappliesSavedLOD(t *testing.T) {
+	for _, target := range []int{hidpp.SurfaceOn, hidpp.SurfaceAuto} {
+		t.Run("Off to "+hidpp.SurfaceName(target)+" applies in the same session", func(t *testing.T) {
+			d, fm, done := lodApplyFake(t)
+			defer done()
+
+			lod := hidpp.LODHigh
+			d.mu.Lock()
+			d.cfg.Software.LOD = &lod
+			d.surfaceOK, d.liveSurface = true, hidpp.SurfaceOff
+			d.mu.Unlock()
+			fm.mu.Lock()
+			fm.surface1 = 0x04 // device sits in Off
+			fm.mu.Unlock()
+
+			if err := d.setGamingSurface(target); err != nil {
+				t.Fatalf("setGamingSurface(%s): %v", hidpp.SurfaceName(target), err)
+			}
+
+			// The surface change landed and was cached; a confirmed
+			// re-apply leaves no pending state.
+			d.mu.Lock()
+			liveSurface, surfaceOK := d.liveSurface, d.surfaceOK
+			pending, why := d.pending, d.pendingWhy
+			d.mu.Unlock()
+			if !surfaceOK || liveSurface != target {
+				t.Errorf("surface cache = (ok=%v, %d), want (true, %d)", surfaceOK, liveSurface, target)
+			}
+			if pending || why != "" {
+				t.Errorf("confirmed re-apply left pending: pending=%v why=%q", pending, why)
+			}
+
+			fm.mu.Lock()
+			writes := append([][]byte(nil), fm.surfaceWrites...)
+			lodWrites := append([][]byte(nil), fm.lodWrites...)
+			lodByte := fm.lodByte
+			fm.mu.Unlock()
+
+			// The mode occupies status1 bits 1-2 (Off=0x04, On=0x02,
+			// Auto=0x00); every other bit carries through from the Off
+			// baseline.
+			if want := byte(target << 1); len(writes) != 1 || len(writes[0]) < 2 || writes[0][1] != want {
+				t.Errorf("ModeStatus writes = % x, want one write with status1 %#02x", writes, want)
+			}
+			// Exactly one fn6 write carries the saved High: the re-apply.
+			// It carries the sensor's current DPI unchanged (400/300 — the
+			// fake's seed), so the LOD change disturbs nothing else.
+			if len(lodWrites) != 1 {
+				t.Fatalf("want exactly one fn6 write, got %d: % x", len(lodWrites), lodWrites)
+			}
+			w := lodWrites[0]
+			if len(w) < 6 || w[5] != hidpp.LODHigh {
+				t.Errorf("fn6 LOD byte = %d, want High re-applied on the surface flip: % x", w[5], w)
+			}
+			if x, y := int(w[1])<<8|int(w[2]), int(w[3])<<8|int(w[4]); x != 400 || y != 300 {
+				t.Errorf("re-apply carried DPI %d/%d, want the sensor's current 400/300", x, y)
+			}
+			if lodByte != hidpp.LODHigh {
+				t.Errorf("device LOD = %d, want High", lodByte)
+			}
+
+			cfg, err := store.LoadConfig()
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if cfg.Software.LOD == nil || *cfg.Software.LOD != hidpp.LODHigh {
+				t.Errorf("disk LOD = %+v, want High preserved", cfg.Software.LOD)
+			}
+			if cfg.Software.SurfaceMode == nil || *cfg.Software.SurfaceMode != target {
+				t.Errorf("disk SurfaceMode = %+v, want %s", cfg.Software.SurfaceMode, hidpp.SurfaceName(target))
+			}
+		})
+	}
+
+	t.Run("Off keeps the LOD deferred", func(t *testing.T) {
+		d, fm, done := lodApplyFake(t)
+		defer done()
+
+		lod := hidpp.LODHigh
+		d.mu.Lock()
+		d.cfg.Software.LOD = &lod
+		d.surfaceOK, d.liveSurface = true, hidpp.SurfaceAuto
+		d.mu.Unlock()
+		// The device starts in Auto, so the flip to Off is a real write.
+
+		if err := d.setGamingSurface(hidpp.SurfaceOff); err != nil {
+			t.Fatalf("setGamingSurface(Off): %v", err)
+		}
+
+		fm.mu.Lock()
+		writes := append([][]byte(nil), fm.surfaceWrites...)
+		lodWrites := append([][]byte(nil), fm.lodWrites...)
+		lodByte := fm.lodByte
+		fm.mu.Unlock()
+
+		if len(writes) != 1 || len(writes[0]) < 2 || writes[0][1] != 0x04 {
+			t.Errorf("ModeStatus writes = % x, want one write with status1 0x04 (Off)", writes)
+		}
+		if len(lodWrites) != 0 {
+			t.Errorf("setting the surface Off must not apply the saved LOD: % x", lodWrites)
+		}
+		if lodByte != hidpp.LODMedium {
+			t.Errorf("device LOD = %d, want it untouched at Medium (lodApplyFake's seed)", lodByte)
+		}
+		// The preference stays the desired state: Off does not clear it.
+		if got, ok := diskLOD(t); !ok || got != hidpp.LODHigh {
+			t.Errorf("disk LOD = (%d, %v), want the preference preserved at High", got, ok)
+		}
+		d.mu.Lock()
+		pending, why := d.pending, d.pendingWhy
+		d.mu.Unlock()
+		if pending || why != "" {
+			t.Errorf("Off flip left pending: pending=%v why=%q", pending, why)
+		}
+	})
+
+	t.Run("unset preference stays a no-op", func(t *testing.T) {
+		d, fm, done := lodApplyFake(t)
+		defer done()
+
+		// LOD stays nil: never configured.
+		d.mu.Lock()
+		d.surfaceOK, d.liveSurface = true, hidpp.SurfaceOff
+		d.mu.Unlock()
+		fm.mu.Lock()
+		fm.surface1 = 0x04
+		fm.mu.Unlock()
+
+		if err := d.setGamingSurface(hidpp.SurfaceOn); err != nil {
+			t.Fatalf("setGamingSurface(On): %v", err)
+		}
+		fm.mu.Lock()
+		lodWrites := append([][]byte(nil), fm.lodWrites...)
+		lodByte := fm.lodByte
+		fm.mu.Unlock()
+		if len(lodWrites) != 0 {
+			t.Errorf("unset LOD preference reached the wire: % x", lodWrites)
+		}
+		if lodByte != hidpp.LODMedium {
+			t.Errorf("device LOD = %d, want it untouched at Medium", lodByte)
+		}
+	})
+
+	t.Run("LOD failure records retry without failing the surface", func(t *testing.T) {
+		d, fm, done := lodApplyFake(t)
+		defer done()
+
+		fm.mu.Lock()
+		fm.lodErrCode = 0x08 // busy: transient, not "unsupported"
+		fm.mu.Unlock()
+
+		lod := hidpp.LODHigh
+		d.mu.Lock()
+		d.cfg.Software.LOD = &lod
+		d.surfaceOK, d.liveSurface = true, hidpp.SurfaceOff
+		d.mu.Unlock()
+		fm.mu.Lock()
+		fm.surface1 = 0x04
+		fm.mu.Unlock()
+
+		// The surface change itself succeeds even though the LOD re-apply
+		// is refused.
+		if err := d.setGamingSurface(hidpp.SurfaceOn); err != nil {
+			t.Fatalf("a failed LOD re-apply must not fail the surface change: %v", err)
+		}
+
+		d.mu.Lock()
+		pending, why, deferred := d.pending, d.pendingWhy, d.pendingDeferred
+		liveSurface := d.liveSurface
+		d.mu.Unlock()
+		if !pending || !strings.Contains(why, "lift-off distance") || !strings.Contains(why, "High") {
+			t.Errorf("LOD failure not recorded: pending=%v why=%q", pending, why)
+		}
+		if deferred {
+			t.Error("hard LOD failure kept the deferred flag: it must ride the normal schedule")
+		}
+		if liveSurface != hidpp.SurfaceOn {
+			t.Errorf("surface cache = %d, want On (the surface change landed)", liveSurface)
+		}
+
+		fm.mu.Lock()
+		writes := append([][]byte(nil), fm.surfaceWrites...)
+		lodByte := fm.lodByte
+		fm.mu.Unlock()
+		if len(writes) != 1 {
+			t.Errorf("ModeStatus writes = %d, want the surface change to land", len(writes))
+		}
+		if lodByte != hidpp.LODMedium {
+			t.Errorf("refused LOD write reached the device: lodByte = %d", lodByte)
+		}
+		// The preference stays the desired state for the retry.
+		if got, ok := diskLOD(t); !ok || got != hidpp.LODHigh {
+			t.Errorf("disk LOD = (%d, %v), want the preference preserved at High", got, ok)
+		}
+	})
+}
