@@ -285,6 +285,20 @@ func NewClient(path string) *Client {
 // Call invokes method with params (may be nil) and, when out is non-nil,
 // unmarshals the result into it.
 func (c *Client) Call(method string, params any, out any) error {
+	return c.call(context.Background(), method, params, out)
+}
+
+// CallWithTimeout is Call with a per-call deadline, aborted once timeout
+// elapses even though the client ceiling is much larger. The window-close
+// path uses it so a wedged daemon cannot stall teardown; the result is
+// discarded (fire-and-forget requests only).
+func (c *Client) CallWithTimeout(method string, params any, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return c.call(ctx, method, params, nil)
+}
+
+func (c *Client) call(ctx context.Context, method string, params any, out any) error {
 	var body io.Reader
 	if params != nil {
 		b, err := json.Marshal(params)
@@ -297,6 +311,7 @@ func (c *Client) Call(method string, params any, out any) error {
 	if err != nil {
 		return err
 	}
+	req = req.WithContext(ctx)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.hc.Do(req)
 	if err != nil {

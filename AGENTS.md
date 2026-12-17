@@ -33,11 +33,12 @@ The window appears only when:
 3. no daemon answered `RegisterGUI` within ~10 s (fallback).
 
 Closing the window is a **full quit**, not a minimize: the close handler asks
-the daemon for `Quit` (best-effort, off the GL thread; `Run` waits a bounded
-2 s for delivery) and the daemon's tray icon disappears with the window before
-the GUI process exits. Minimizing hides the window to the tray and leaves both
-processes running. Automation that clicks the window's X therefore takes the
-daemon down too — restart `app-strikehub@autostart.service` afterwards.
+the daemon for `Quit` synchronously with a bounded 750 ms timeout — Fyne's GL
+teardown can abort the process mid-shutdown, so delivery must not depend on a
+detached goroutine — and the daemon's tray icon disappears with the window.
+Minimizing hides the window to the tray and leaves both processes running.
+Automation that clicks the window's X therefore takes the daemon down too —
+restart `app-strikehub@autostart.service` afterwards.
 
 So a plain `./bin/strikehub-gui` produces a live process with **no
 window** — that is not a hang. To test the GUI manually or via desktop

@@ -69,11 +69,11 @@ const (
 	refreshPeriod = 2 * time.Second
 	debounceDelay = 350 * time.Millisecond
 
-	// quitGracePeriod bounds how long the process waits for the
-	// window-close handler's best-effort daemon Quit request to be
-	// delivered before it exits; the daemon answers that method
-	// immediately, so the wait only bites when the daemon is wedged.
-	quitGracePeriod = 2 * time.Second
+	// quitRequestTimeout bounds the daemon Quit request made from the
+	// window-close handler: the daemon answers Quit immediately, so this
+	// only bites when the daemon is wedged, and a sub-second stall during
+	// window teardown is invisible.
+	quitRequestTimeout = 750 * time.Millisecond
 
 	// bhopMinMs/bhopMaxMs/bhopStepMs are the verified host bunny-hop
 	// (scroll-wheel filter) limits of this device (internal/hidpp/surface.go):
@@ -228,13 +228,6 @@ type App struct {
 	win     fyne.Window
 	client  *api.Client
 	done    chan struct{}
-
-	// quitDone receives one token when the window-close handler's
-	// best-effort daemon Quit request has been sent; Run waits a bounded
-	// moment on it before exiting so the tray icon goes away with the
-	// window. Buffered size 1 with a non-blocking send: a second send can
-	// never panic.
-	quitDone chan struct{}
 
 	// tray-first window control: the window starts hidden (no taskbar
 	// entry) and a private X connection turns the WM's minimize into
@@ -422,16 +415,19 @@ func dumpWide(o fyne.CanvasObject, depth int) {
 // shows itself straight away. With zero windows the Fyne main loop simply
 // waits, so the process idles in the tray. Closing the window is a full
 // quit: the close handler asks the daemon to shut down (its tray icon
-// included) and the process waits a bounded moment for that request to
-// land before exiting; minimizing hides the window to the tray instead.
+// included) with a bounded synchronous request before the window is torn
+// down; minimizing hides the window to the tray instead.
 func Run() error {
+	// Tolerate async X errors for the whole process lifetime: teardown
+	// races (see xerr.go) must not kill the process before the window-close
+	// handler can ask the daemon to quit.
+	installXErrorHandler()
 	// Keep an installed desktop-entry icon in sync with this build before the
 	// window can appear in the task bar (see desktopicon.go).
 	refreshDesktopIcon()
 	a := &App{
-		client:   api.NewClient(""),
-		done:     make(chan struct{}),
-		quitDone: make(chan struct{}, 1),
+		client: api.NewClient(""),
+		done:   make(chan struct{}),
 	}
 	a.fyneApp = app.NewWithID("local.strikehub.gui")
 	a.fyneApp.Settings().SetTheme(accentTheme{})
@@ -476,15 +472,13 @@ func Run() error {
 		}
 		// Closing the window is a full quit, not a hide-to-tray: ask the
 		// daemon to shut down too so its tray icon disappears with the
-		// window. Best-effort and off the GL thread — Run waits a bounded
-		// moment for delivery before the process exits.
-		go func() {
-			_ = a.client.Call("Quit", nil, nil)
-			select {
-			case a.quitDone <- struct{}{}:
-			default:
-			}
-		}()
+		// window. The request goes out synchronously and bounded — Fyne's
+		// GL teardown can abort the process with an X error before a
+		// detached goroutine ever runs, so delivery must not depend on
+		// one. The daemon answers Quit immediately; the deadline only
+		// bites when it is wedged.
+		quitErr := a.client.CallWithTimeout("Quit", nil, quitRequestTimeout)
+		uiTrace("onClosed: daemon Quit err=%v", quitErr)
 		close(a.done)
 	})
 	a.startRefresh()
@@ -525,13 +519,6 @@ func Run() error {
 	}
 
 	a.fyneApp.Run()
-	// The close handler asks the daemon to quit from a goroutine; give the
-	// request a bounded moment to reach the daemon before the process exits,
-	// so a full quit always delivers even while the window tears down.
-	select {
-	case <-a.quitDone:
-	case <-time.After(quitGracePeriod):
-	}
 	return nil
 }
 

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // testHandler answers Ping and Echo; everything else is an error.
@@ -202,5 +203,37 @@ func TestProbeAliveDead(t *testing.T) {
 	}
 	if ProbeAlive(plain) {
 		t.Error("plain file must not probe alive")
+	}
+}
+
+// TestCallWithTimeoutAbortsStalledHandler checks the bounded call gives up
+// at its deadline even when the handler never answers, so the window-close
+// path can never stall on a wedged daemon.
+func TestCallWithTimeoutAbortsStalledHandler(t *testing.T) {
+	useTempRuntime(t)
+	sock := filepath.Join(t.TempDir(), "strikehub-test.sock")
+	release := make(chan struct{})
+	hang := func(method string, params json.RawMessage) (any, error) {
+		<-release // never answers until the test tears down
+		return nil, errors.New("released")
+	}
+	_, stopAPI, releaseLock, err := Serve(sock, hang)
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	t.Cleanup(func() {
+		close(release) // unblock the handler before the server stops
+		stopAPI()
+		releaseLock()
+	})
+
+	c := NewClient(sock)
+	start := time.Now()
+	err = c.CallWithTimeout("Ping", nil, 150*time.Millisecond)
+	if err == nil {
+		t.Fatal("stalled handler: the deadline must abort the call")
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("call took %v; the deadline should bound it far below the client ceiling", elapsed)
 	}
 }
