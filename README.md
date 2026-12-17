@@ -1,9 +1,9 @@
 # StrikeHub
 
-A native Linux control app for the **Logitech PRO X2 SUPERSTRIKE** — onboard
-profiles, DPI, polling rate, haptics, and button remapping — with a background
-daemon, a system-tray icon, and a dark Fyne GUI. No Wine, no cloud account, no
-G HUB.
+A native Linux control app for the **Logitech PRO X 2 SUPERSTRIKE** — onboard
+profiles, DPI, lift-off distance, polling rate, gaming surface and bunny hop,
+haptics, and button remapping — with a background daemon, a system-tray icon,
+and a dark Fyne GUI. No Wine, no cloud account, no G HUB.
 
 ![StrikeHub](assets/screenshot.png)
 
@@ -12,8 +12,8 @@ StrikeHub is built on the
 **mclol0** (account now **k4z-1337**): the HID++ protocol layer in
 `internal/hidpp` and the GUI's visual foundation in `internal/ui` derive
 directly from that project. On top of it, StrikeHub
-adds a daemon + tray + GUI stack and a 14-point reliability pass verified
-against real hardware — the full engineering log is in
+adds a daemon + tray + GUI stack and a multi-pass reliability review
+verified against real hardware — the full engineering log is in
 [`docs/reliability-pass.md`](docs/reliability-pass.md).
 
 > 🤖 **AI-assisted development** — StrikeHub's own code (daemon, tray, GUI,
@@ -26,11 +26,20 @@ against real hardware — the full engineering log is in
 ## Features
 
 - **Onboard profiles** — manage all 5 onboard profiles: per-profile DPI (X/Y),
-  polling rate, enable/disable, set-active, rename. Writes go to the mouse's
-  onboard memory (CRC-verified, read back), so settings survive replug, wake,
-  and reboot.
+  lift-off distance, polling rate, enable/disable, set-active, rename. Writes
+  go to the mouse's onboard memory (CRC-verified, read back), so settings
+  survive replug, wake, and reboot.
 - **Polling rate** — 125–8000 Hz. The device is capped at 1000 Hz wired;
-  wireless goes up to 8000 Hz.
+  wireless goes up to 8000 Hz. An on-demand diagnostic counts the motion
+  reports the kernel actually delivers, so the rate the host receives is
+  measured, not assumed.
+- **Lift-off distance (LOD)** — Low, Medium, or High sensor lift-off
+  distance. The saved preference rides the same HID++ write as the DPI
+  values, is re-applied when the gaming surface mode flips back on, and can
+  be stored per onboard profile; available while the surface is Auto or On.
+- **Gaming surface & bunny hop** — sensor surface mode (Auto/On/Off, feature
+  `0x8090`) and the scroll-wheel bunny-hop filter (feature `0x80E0`),
+  applied immediately in software mode.
 - **Haptics** — analog-trigger click haptics, actuation point, and rapid
   trigger (HID++ feature `0x1B0C`, HITS code format).
 - **Button remapping** — remap any button to another mouse button, a keyboard
@@ -220,18 +229,20 @@ writes a standard XDG autostart entry under the same base
 
 ## Status
 
-Verified on a physical **PRO X2 SUPERSTRIKE**: wireless over the LIGHTSPEED
-receiver (`046d:40bd`) covers onboard-profile writes, DPI, polling rate
-(measured on-device), haptics, button remapping, battery, tray, autostart,
-and GUI. Wired (direct USB-C, `046d:c0a8`) was exercised on the physical
+Verified on a physical **PRO X 2 SUPERSTRIKE**: wireless over the LIGHTSPEED
+receiver (`046d:40bd`) covers onboard-profile writes (including the
+per-profile lift-off-distance byte), DPI, lift-off distance (two-phase lift
+test: ~180× tracking-event contrast between the Low and High settings at the
+same lift height), polling rate (measured on-device and with the evdev
+diagnostic), gaming-surface and bunny-hop controls (wire formats verified on
+the live device), haptics, button remapping, battery, tray, autostart, and
+GUI. Wired (direct USB-C, `046d:c0a8`) was exercised on the physical
 device for connect and the 1000 Hz polling ceiling; its hidraw rule rests
 on kernel-log identity evidence, and its evdev rule on a live enumeration
 of the wired mouse's interfaces (only the mouse collection's motion node
 carries `ID_INPUT_MOUSE`).
-**Bluetooth is untested and pending**: discovery targets USB hidraw devices
-and no Bluetooth verification exists in this repository. If a mode isn't
-detected, open an issue with your output — reports from untested
-transports are especially welcome.
+If a mode isn't detected, open an issue with your output — reports from
+different receivers, kernels, and desktops are especially welcome.
 
 ## Credits & acknowledgements
 

@@ -2003,4 +2003,19 @@ format.
 - Game detection is not implemented (unavailable under Wayland); software
   profiles apply manually or as default — the daemon never claims
   auto-switching it cannot do.
+
+---
+
+## Post-pass correction — 2026-12-16 (Bluetooth premise)
+
+The README's "**Bluetooth is untested and pending**" Status note (written
+by the 2026-12-15 pass and recorded above, including "Bluetooth remains
+pending hardware verification") rested on a false premise: the PRO X 2
+SUPERSTRIKE has no Bluetooth radio. Logitech's own specification lists the
+connection type as LIGHTSPEED 2 wireless only, and independent reviews
+(Tom's Hardware, PC Gamer, RTINGS) confirm the absence. Bluetooth was never
+a scope of this project, so the README note is removed and its issue
+invitation rewritten to name the transports that exist. No code or test
+change accompanies the correction: discovery has always targeted USB hidraw
+nodes and nothing in the tree ever opened a Bluetooth transport.
 - Full feature-parity sweep against G HUB still needs the physical mouse.

@@ -17,8 +17,10 @@ Design/reliability notes: `docs/reliability-pass.md`.
 - `internal/store` — JSON config (`~/.config/strikehub/config.json`).
 - `cmd/baseline-probe`, `cmd/modeprobe`, `cmd/surfacetest` — read-only /
   interactive diagnostic harnesses used to verify wire formats against a
-  live device (gaming surface 0x8090, bunny hop 0x80E0). Re-run them when
-  re-verifying after a firmware change instead of guessing.
+  live device (gaming surface 0x8090, bunny hop 0x80E0, sensor/LOD 0x2202).
+  Re-run them when re-verifying after a firmware change instead of guessing.
+- `cmd/featdump`, `cmd/strikehub-probe` — read-only device probes: full
+  HID++ feature-table dump and getter-only feature survey. Never write.
 
 ## Testing the GUI (read before automating it)
 
@@ -62,6 +64,21 @@ live in `bin/`.
 intentionally unformatted (`internal/hidpp/features.go` is a verbatim
 upstream copy; likewise `profile.go`, `internal/ui/battery.go`,
 `cmd/strikehub-probe/main.go`).
+
+## LOD specifics
+
+Wire levels: 1 = Low, 2 = Medium, 3 = High (`hidpp.LOD*`). Live control
+rides the extended DPI feature's set function (0x2202 fn6,
+`[sensor, Xhi, Xlo, Yhi, Ylo, lod]`); `SetDPI(x, y, lod *int)` carries the
+saved LOD on the same request. `lod == nil` preserves the device's current
+LOD (classic DPI-only write); `lod == 0` clears the stored preference
+without a mouse write. The setting is only available while the Gaming
+Surface is Auto or On; Off defers it and a retry is scheduled. Onboard
+profiles carry the same byte per DPI stage (sector `raw[8]` of the 255-byte
+sector, CRC-16/CCITT-FALSE tail) — `VerifyProfileLOD` gates every edit
+before any device write. The fn5 getter's LOD byte is stale on this
+firmware: never show it as live, and never treat a DPI read-back as
+physical LOD proof.
 
 ## Hardware discipline
 
