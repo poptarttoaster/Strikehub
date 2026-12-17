@@ -1,8 +1,10 @@
 // Package ui renders the StrikeHub control panel with Fyne. The GUI never
 // talks to the mouse directly: every read and write goes through the
 // StrikeHub daemon over its Unix-domain JSON API, so the daemon stays the
-// single owner of device state and the tray keeps working when this window
-// is closed.
+// single owner of device state. Closing the window is a full quit: the GUI
+// asks the daemon to shut down (tray icon included) before the process
+// exits; minimizing instead hides the window to the tray and leaves both
+// processes running.
 //
 // Portions of this file (the tab scaffold and several small layout helpers)
 // are derived from linux-superstrike's internal/ui/ui.go, Copyright (c) 2026
@@ -66,6 +68,12 @@ const (
 	dpiStep       = 20
 	refreshPeriod = 2 * time.Second
 	debounceDelay = 350 * time.Millisecond
+
+	// quitGracePeriod bounds how long the process waits for the
+	// window-close handler's best-effort daemon Quit request to be
+	// delivered before it exits; the daemon answers that method
+	// immediately, so the wait only bites when the daemon is wedged.
+	quitGracePeriod = 2 * time.Second
 
 	// bhopMinMs/bhopMaxMs/bhopStepMs are the verified host bunny-hop
 	// (scroll-wheel filter) limits of this device (internal/hidpp/surface.go):
@@ -220,6 +228,13 @@ type App struct {
 	win     fyne.Window
 	client  *api.Client
 	done    chan struct{}
+
+	// quitDone receives one token when the window-close handler's
+	// best-effort daemon Quit request has been sent; Run waits a bounded
+	// moment on it before exiting so the tray icon goes away with the
+	// window. Buffered size 1 with a non-blocking send: a second send can
+	// never panic.
+	quitDone chan struct{}
 
 	// tray-first window control: the window starts hidden (no taskbar
 	// entry) and a private X connection turns the WM's minimize into
@@ -405,14 +420,18 @@ func dumpWide(o fyne.CanvasObject, depth int) {
 // opened from the tray icon: the daemon signals this process (SIGUSR1) to
 // open it, and a GUI spawned as a fallback carries STRIKEHUB_SHOW=1 so it
 // shows itself straight away. With zero windows the Fyne main loop simply
-// waits, so the process idles in the tray.
+// waits, so the process idles in the tray. Closing the window is a full
+// quit: the close handler asks the daemon to shut down (its tray icon
+// included) and the process waits a bounded moment for that request to
+// land before exiting; minimizing hides the window to the tray instead.
 func Run() error {
 	// Keep an installed desktop-entry icon in sync with this build before the
 	// window can appear in the task bar (see desktopicon.go).
 	refreshDesktopIcon()
 	a := &App{
-		client: api.NewClient(""),
-		done:   make(chan struct{}),
+		client:   api.NewClient(""),
+		done:     make(chan struct{}),
+		quitDone: make(chan struct{}, 1),
 	}
 	a.fyneApp = app.NewWithID("local.strikehub.gui")
 	a.fyneApp.Settings().SetTheme(accentTheme{})
@@ -455,6 +474,17 @@ func Run() error {
 				}()
 			}
 		}
+		// Closing the window is a full quit, not a hide-to-tray: ask the
+		// daemon to shut down too so its tray icon disappears with the
+		// window. Best-effort and off the GL thread — Run waits a bounded
+		// moment for delivery before the process exits.
+		go func() {
+			_ = a.client.Call("Quit", nil, nil)
+			select {
+			case a.quitDone <- struct{}{}:
+			default:
+			}
+		}()
 		close(a.done)
 	})
 	a.startRefresh()
@@ -495,6 +525,13 @@ func Run() error {
 	}
 
 	a.fyneApp.Run()
+	// The close handler asks the daemon to quit from a goroutine; give the
+	// request a bounded moment to reach the daemon before the process exits,
+	// so a full quit always delivers even while the window tears down.
+	select {
+	case <-a.quitDone:
+	case <-time.After(quitGracePeriod):
+	}
 	return nil
 }
 

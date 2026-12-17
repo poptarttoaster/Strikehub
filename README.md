@@ -221,7 +221,10 @@ reboot.
 
 The daemon registers the tray icon and spawns the GUI hidden; click the tray
 icon to open it. A manually-started `strikehub-gui` also begins hidden — set
-`STRIKEHUB_SHOW=1` to have its window appear right away. Config lives in
+`STRIKEHUB_SHOW=1` to have its window appear right away. Closing the window
+quits the whole app: the GUI asks the daemon to shut down and the tray icon
+disappears with it. Minimizing hides the window to the tray instead, leaving
+both running. Config lives in
 `$XDG_CONFIG_HOME/strikehub`, falling back to `~/.config/strikehub` when
 `XDG_CONFIG_HOME` is unset; enabling autostart
 writes a standard XDG autostart entry under the same base

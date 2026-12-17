@@ -32,6 +32,13 @@ The window appears only when:
 2. the process was started with `STRIKEHUB_SHOW=1`, or
 3. no daemon answered `RegisterGUI` within ~10 s (fallback).
 
+Closing the window is a **full quit**, not a minimize: the close handler asks
+the daemon for `Quit` (best-effort, off the GL thread; `Run` waits a bounded
+2 s for delivery) and the daemon's tray icon disappears with the window before
+the GUI process exits. Minimizing hides the window to the tray and leaves both
+processes running. Automation that clicks the window's X therefore takes the
+daemon down too — restart `app-strikehub@autostart.service` afterwards.
+
 So a plain `./bin/strikehub-gui` produces a live process with **no
 window** — that is not a hang. To test the GUI manually or via desktop
 automation, launch it with:
