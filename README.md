@@ -26,9 +26,12 @@ verified against real hardware — the full engineering log is in
 ## Features
 
 - **Onboard profiles** — manage all 5 onboard profiles: per-profile DPI (X/Y),
-  lift-off distance, polling rate, enable/disable, set-active, rename. Writes
-  go to the mouse's onboard memory (CRC-verified, read back), so settings
-  survive replug, wake, and reboot.
+  lift-off distance, polling rate, enable/disable, set-active, rename,
+  duplicate, import/export, and a global profile lock. Writes go to the
+  mouse's onboard memory (CRC-verified, read back), so settings survive
+  replug, wake, and reboot.
+- **Software presets** — unlimited StrikeHub-side presets of the current
+  software settings; create, edit, delete, and apply them manually.
 - **Polling rate** — 125–8000 Hz. The device is capped at 1000 Hz wired;
   wireless goes up to 8000 Hz. An on-demand diagnostic counts the motion
   reports the kernel actually delivers, so the rate the host receives is
@@ -41,11 +44,16 @@ verified against real hardware — the full engineering log is in
   `0x8090`) and the scroll-wheel bunny-hop filter (feature `0x80E0`),
   applied immediately in software mode.
 - **Haptics** — analog-trigger click haptics, actuation point, and rapid
-  trigger (HID++ feature `0x1B0C`, HITS code format).
+  trigger (HID++ feature `0x1B0C`, HITS code format); G HUB–compatible HITS
+  codes can be imported and exported.
 - **Button remapping** — remap any button to another mouse button, a keyboard
   key (with Ctrl/Shift/Alt/Super), a media key, a built-in function (DPI /
-  profile cycle, etc.), or disable it.
+  profile cycle, etc.), or disable it. Assignments are written into the
+  mouse's onboard profile, so they survive replug.
 - **Live dashboard** — battery, firmware, connection mode, active profile.
+- **Configuration backups** — create, list, and restore backups of the
+  StrikeHub config and the mouse's onboard sectors, kept under
+  `~/.config/strikehub`.
 - **Tray + autostart** — the daemon owns the tray icon; one click opens the
   GUI. Autostart at login is a toggle in the app.
 - **Scriptable API** — JSON over a Unix domain socket

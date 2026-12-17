@@ -124,6 +124,7 @@ func (a *App) buildSettings() fyne.CanvasObject {
 	verified := []string{
 		"✔ DPI — independent X/Y, 100–44000 in steps of 20",
 		"✔ Polling rate — 125–8000 Hz (8000 Hz on LIGHTSPEED wireless; USB-wired caps at 1000 Hz)",
+		"✔ Lift-off distance — Low/Medium/High; rides the 0x2202 fn6 DPI write (confirmed by ack + DPI read-back), stored per onboard profile, re-applied on every connect; applies while the surface is Auto or On",
 		"✔ Left/right actuation point — 1–10",
 		"✔ Left/right rapid trigger + minimum actuation — 1–5",
 		"✔ Left/right click haptics — 0–6 (0 = Off)",
@@ -132,11 +133,11 @@ func (a *App) buildSettings() fyne.CanvasObject {
 		"✔ Button assignments — mouse buttons, keyboard keys with modifiers, media keys, mouse functions",
 		"✔ Onboard profiles (5 slots) — edit, rename, enable/disable, duplicate, import/export, set default, global lock",
 		"✔ Software presets — unlimited, create/edit/delete/apply manually",
+		"✔ Configuration backups — create, list and restore StrikeHub config + onboard sectors under ~/.config/strikehub",
 		"✔ HITS import/export — G HUB–compatible codes",
 		"✔ Battery status, firmware version, onboard/software modes, auto-restore after reconnect",
 	}
 	unsupported := []string{
-		"✖ Lift-off distance — not exposed by this device's firmware",
 		"✖ Wheel tilt assignment — not exposed",
 		"✖ Rapid trigger Off — no verified encoding on this firmware (the level-0 write is rejected); levels 1–5 apply",
 		"✖ Separate wired vs wireless rate values — single rate control; USB-wired automatically caps at 1000 Hz",
